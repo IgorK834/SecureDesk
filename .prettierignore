@@ -10,3 +10,4 @@ AGENTS.md
 docs/course/backlog.md
 docs/design-concept/
 apps/backend/src/server/db/migrations/meta/
+deploy/helm/**/templates/

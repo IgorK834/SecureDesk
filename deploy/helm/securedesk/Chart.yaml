@@ -1,0 +1,15 @@
+apiVersion: v2
+name: securedesk
+description: SecureDesk helpdesk demo
+type: application
+version: 0.1.0
+appVersion: '0.1.0'
+dependencies:
+  - name: postgresql
+    version: 0.1.0
+    repository: file://charts/postgresql
+    condition: postgresql.enabled
+  - name: redis
+    version: 0.1.0
+    repository: file://charts/redis
+    condition: redis.enabled

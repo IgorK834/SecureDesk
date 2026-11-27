@@ -45,6 +45,9 @@ function event(description: string, details: z.ZodType = empty) {
 }
 
 export const AUDIT_ACTIONS = {
+  DATA_IMPORTED: {
+    SUCCESS: event('Legacy database imported.', z.strictObject({ auditEntries: count })),
+  },
   DATABASE_SEEDED: {
     SUCCESS: event(
       'Database seed applied.',

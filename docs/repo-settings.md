@@ -93,6 +93,12 @@ To opt into staged secret scanning locally, install Gitleaks and set
 `git config --local core.hooksPath scripts/hooks`. If you already use a hooks directory, invoke
 `scripts/hooks/pre-commit` from your existing pre-commit hook instead.
 
+Dependabot checks npm, GitHub Actions, Docker and Compose weekly. npm minor and patch updates share
+one pull request. The `dependencies` job validates a CycloneDX SBOM and uploads the OSV report for
+the entire lockfile. The required `lint` job fails on high or critical production npm advisories.
+Each exception in [the audit allowlist](../audit-allowlist.json) needs
+an exact GHSA ID, a reason and a UTC expiry date. The exception becomes invalid on that date.
+
 ```bash
 gh api -X PUT repos/IgorK834/SecureDesk/private-vulnerability-reporting
 gh api -X PATCH repos/IgorK834/SecureDesk \

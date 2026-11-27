@@ -1,0 +1,32 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-config
+data:
+  APP_ORIGIN: {{ .Values.appOrigin | quote }}
+  COOKIE_SECURE: {{ .Values.cookieSecure | toString | quote }}
+  DATABASE_PATH: /data/securedesk.sqlite
+  TRUST_PROXY: 'true'
+  TRUSTED_PROXY_HOPS: '1'
+  CAPTCHA_LOGIN_PROVIDER: internal
+  CAPTCHA_PASSWORD_CHANGE_PROVIDER: internal
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ .Release.Name }}-data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: {{ .Values.storage.size }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ .Release.Name }}-credentials
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: {{ .Values.storage.credentialsSize }}

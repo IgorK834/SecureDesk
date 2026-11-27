@@ -179,3 +179,25 @@ scripts/         CLI tools: bot simulator, report builder, CI-style checks, issu
 tests/           cross-app unit, integration and Playwright tests
 observability/   Loki and Grafana provisioning for the optional audit log shipping
 ```
+
+## Container demo
+
+Run `docker compose up --build` and open `http://localhost:8080`. The port is bound to loopback.
+Compose applies migrations and seeds demo accounts and tickets before the backend starts. To read
+the generated development passwords, use `docker compose run --rm --no-deps --entrypoint cat seed
+apps/backend/.local/initial-credentials.txt` in a private terminal. The credential file is mounted
+only by the seed service and has mode 0600.
+
+The backend, frontend and database tools run as non-root with read-only root filesystems and no
+Linux capabilities. The ARM64 backend image measured 392 MB with `docker image inspect`. Local
+development secrets are generated into the data volume. Supply your own configuration in an
+untracked `.env.compose` when needed. The Docker build excludes environment files and local data.
+
+The demo uses its own SQLite volume. See the [PostgreSQL import runbook](migration-sqlite-to-postgres.md)
+for the separate local PostgreSQL instance and data migration. The demo does not use the imported
+database yet.
+
+The optional `observability`, `idp`, `mail` and `av` profiles start Loki and Grafana, Keycloak,
+Mailpit and ClamAV respectively. The `database` profile starts PostgreSQL and Redis for development
+of the upcoming data layer. Its PostgreSQL port defaults to `55432`, so use a different
+`POSTGRES_PORT` when the separate migration instance is running.

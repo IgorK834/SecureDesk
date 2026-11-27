@@ -30,7 +30,7 @@ function problemId(id: unknown): string | null {
   return typeof id === 'string' ? sanitizeForLog(id, 128) : null;
 }
 
-function inspect(
+export function inspectAuditRow(
   row: AuditLogRow,
   previousSeq: number,
   previousHash: string,
@@ -99,7 +99,7 @@ export async function verifyAuditChain(
           await setImmediate();
           sliceStarted = performance.now();
         }
-        const kind = inspect(row, previousSeq, previousHash);
+        const kind = inspectAuditRow(row, previousSeq, previousHash);
         if (kind && problems.length < MAX_PROBLEMS)
           problems.push({
             seq: Number.isSafeInteger(row.seq) ? row.seq : null,

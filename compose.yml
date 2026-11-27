@@ -1,0 +1,112 @@
+name: securedesk-demo
+
+x-backend-env: &backend-env
+  DATABASE_PATH: /data/securedesk.sqlite
+  APP_ORIGIN: http://localhost:8080
+  COOKIE_SECURE: 'false'
+  TRUST_PROXY: 'true'
+  TRUSTED_PROXY_HOPS: '1'
+  CAPTCHA_LOGIN_PROVIDER: internal
+  CAPTCHA_PASSWORD_CHANGE_PROVIDER: internal
+
+x-hardened: &hardened
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  tmpfs: [/tmp]
+
+x-db-tools: &db-tools
+  <<: *hardened
+  build:
+    context: .
+    dockerfile: apps/backend/Dockerfile
+    target: db-tools
+  image: securedesk-db-tools:local
+  environment: *backend-env
+  volumes: [app-data:/data]
+
+services:
+  migrate:
+    <<: *db-tools
+    command: ['sh', '-ec', 'node deploy/containers/init-demo-secrets.mjs && npm run db:migrate']
+  seed:
+    <<: *db-tools
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      <<: *backend-env
+      NODE_ENV: development
+    command: ['npm', 'run', 'db:seed']
+    volumes: [app-data:/data, demo-credentials:/app/apps/backend/.local]
+  backend:
+    <<: *hardened
+    build:
+      context: .
+      dockerfile: apps/backend/Dockerfile
+    image: securedesk-backend:local
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+    env_file:
+      - path: .env.compose
+        required: false
+    environment: *backend-env
+    volumes: [app-data:/data]
+  frontend:
+    <<: *hardened
+    build:
+      context: .
+      dockerfile: apps/frontend/Dockerfile
+    image: securedesk-frontend:local
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports: ['127.0.0.1:${SECUREDESK_HTTP_PORT:-8080}:8080']
+  postgres:
+    extends:
+      file: compose.postgres.yml
+      service: postgres
+    profiles: [database]
+  redis:
+    profiles: [database]
+    image: redis:7-alpine
+    command: ['redis-server', '--save', '', '--appendonly', 'no']
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 12
+  loki:
+    extends:
+      file: docker-compose.observability.yml
+      service: loki
+    profiles: [observability]
+  grafana:
+    extends:
+      file: docker-compose.observability.yml
+      service: grafana
+    profiles: [observability]
+  idp:
+    profiles: [idp]
+    image: quay.io/keycloak/keycloak:26.6
+    command: ['start-dev']
+    cap_drop: [ALL]
+    ports: ['127.0.0.1:8081:8080']
+  mail:
+    profiles: [mail]
+    image: axllent/mailpit:v1.29
+    cap_drop: [ALL]
+    ports: ['127.0.0.1:8025:8025']
+  av:
+    profiles: [av]
+    image: clamav/clamav:1.4
+    volumes: [virus-definitions:/var/lib/clamav]
+
+volumes:
+  app-data:
+  demo-credentials:
+  postgres-data:
+  loki-data:
+  grafana-data:
+  virus-definitions:

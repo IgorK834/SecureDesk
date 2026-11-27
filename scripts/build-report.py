@@ -50,6 +50,13 @@ ARIAL_BOLD = Path("/System/Library/Fonts/Supplemental/Arial Bold.ttf")
 ARIAL_ITALIC = Path("/System/Library/Fonts/Supplemental/Arial Italic.ttf")
 ARIAL_MONO = Path("/System/Library/Fonts/Monaco.ttf")
 
+if not ARIAL.is_file():
+    fonts = Path("/usr/share/fonts/truetype/dejavu")
+    ARIAL = fonts / "DejaVuSans.ttf"
+    ARIAL_BOLD = fonts / "DejaVuSans-Bold.ttf"
+    ARIAL_ITALIC = fonts / "DejaVuSans-Oblique.ttf"
+    ARIAL_MONO = fonts / "DejaVuSansMono.ttf"
+
 pdfmetrics.registerFont(TTFont("Report", str(ARIAL)))
 pdfmetrics.registerFont(TTFont("Report-Bold", str(ARIAL_BOLD)))
 pdfmetrics.registerFont(TTFont("Report-Italic", str(ARIAL_ITALIC)))
