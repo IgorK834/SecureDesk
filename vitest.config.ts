@@ -23,6 +23,7 @@ export default defineConfig({
   ],
   test: {
     environment: 'node',
+    maxWorkers: 4,
     setupFiles: ['tests/helpers/clean-env.ts'],
     projects: [
       {

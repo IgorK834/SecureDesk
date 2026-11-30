@@ -1,11 +1,10 @@
 import { constants } from 'node:fs';
 import { mkdir, open, stat } from 'node:fs/promises';
 import path from 'node:path';
-import { configuredAuditAnchorPath } from '../audit/anchor';
 import { sanitizeForLog } from '../audit/sanitize';
 import { detectionAlertDetails } from '../detection/details';
 import type { AlertDispatcher, AlertResult, SecurityEventRecord } from '../security/alerts';
-import { physicalPath, privateFilePath } from '../security/private-file';
+import { privateFilePath } from '../security/private-file';
 
 export function assertAlertFileConfig(): void {
   const configured = process.env.ALERT_FILE_PATH?.trim();
@@ -15,27 +14,18 @@ export function assertAlertFileConfig(): void {
 export class FileAlertDispatcher implements AlertDispatcher {
   readonly id = 'detection-alert-file';
 
-  constructor(private readonly databaseName: () => string) {}
+  constructor(private readonly anchorFile: () => string | undefined) {}
 
   async send(event: SecurityEventRecord): Promise<AlertResult> {
     if (event.type !== 'DETECTION_ALERT') return { outcome: 'SUPPRESSED' };
 
-    const database = this.databaseName();
+    const anchor = this.anchorFile();
     const filename = privateFilePath(
-      process.env.ALERT_FILE_PATH?.trim() ||
-        path.join(path.dirname(database), 'alerts', 'security-alerts.jsonl'),
+      process.env.ALERT_FILE_PATH?.trim() || path.resolve('.local/alerts/security-alerts.jsonl'),
       'ALERT_FILE_PATH',
     );
-    const anchor = configuredAuditAnchorPath(database);
-    const anchorPath =
-      anchor && path.join(physicalPath(path.dirname(anchor)), path.basename(anchor));
-    if (
-      ['', '-wal', '-shm', '-journal'].some(
-        (suffix) => filename === physicalPath(database + suffix),
-      ) ||
-      filename === anchorPath
-    ) {
-      throw new Error('ALERT_FILE_PATH must be separate from the database and audit anchor.');
+    if (anchor && filename === anchor) {
+      throw new Error('ALERT_FILE_PATH must be separate from the audit anchor.');
     }
 
     const directory = path.dirname(filename);

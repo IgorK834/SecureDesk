@@ -1,11 +1,10 @@
+import { createTestDb as createDb, databaseUrl } from '../../../tests/helpers/postgres';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { appendAuditEntry } from '../src/server/audit/append';
-import { createDb } from '../src/server/db/connection';
-import { runMigrations } from '../src/server/db/migrate';
 
 vi.setConfig({ testTimeout: 30_000 });
 
@@ -40,81 +39,93 @@ afterEach(() => rmSync(tmp, { recursive: true, force: true }));
 const resetArgs = (script: 'migrate' | 'reset-db' | 'purge') =>
   script === 'reset-db' ? ['dev'] : [];
 
-describe.each(['migrate', 'reset-db', 'purge'] as const)(
-  '%s script refuses a bad configuration',
-  (script) => {
-    it('exits non-zero with a clear message when DATABASE_PATH is missing', () => {
-      const { status, out } = run(script, {}, resetArgs(script));
-
-      expect(status).toBe(1);
-      expect(out).toMatch(/DATABASE_PATH is not set/);
-    });
-
-    it('exits non-zero when the dev and test paths are identical', () => {
-      const file = path.join(tmp, 'same.sqlite');
-
-      const { status, out } = run(
-        script,
-        { DATABASE_PATH: file, TEST_DATABASE_PATH: file },
-        resetArgs(script),
-      );
-
-      expect(status).toBe(1);
-      expect(out).toMatch(/must be different files/);
-      expect(existsSync(file)).toBe(false);
-    });
-
-    it('exits non-zero when the path is under public/', () => {
-      const file = path.join(tmp, 'public', 'db.sqlite');
-
-      const { status, out } = run(script, { DATABASE_PATH: file }, resetArgs(script));
-
-      expect(status).toBe(1);
-      expect(out).toMatch(/public\//);
-      expect(existsSync(file)).toBe(false);
-    });
-  },
-);
-
-describe('migrate script', () => {
-  it('creates the database file and exits 0 on a valid configuration', () => {
-    const file = path.join(tmp, 'data', 'dev.sqlite');
-
-    const { status, out } = run('migrate', { DATABASE_PATH: file });
-
-    expect(out).toMatch(/db:migrate OK/);
-    expect(status).toBe(0);
-    expect(existsSync(file)).toBe(true);
-  });
-});
-
-describe('purge script', () => {
-  it('purges a migrated database, says how much it removed and exits 0', () => {
-    const file = path.join(tmp, 'data', 'dev.sqlite');
-    expect(run('migrate', { DATABASE_PATH: file }).status).toBe(0);
-
-    const { status, out } = run('purge', { DATABASE_PATH: file });
-
-    expect(out).toMatch(
-      /maintenance:purge OK - removed 0 login attempts, 0 CAPTCHA challenges, 0 security events/,
-    );
-    expect(status).toBe(0);
-  });
-
-  it('exits non-zero with a message on a database that was never migrated', () => {
-    const { status, out } = run('purge', { DATABASE_PATH: path.join(tmp, 'data', 'empty.sqlite') });
+describe.each(['reset-db'] as const)('%s script refuses a bad configuration', (script) => {
+  it('exits non-zero with a clear message when DATABASE_PATH is missing', () => {
+    const { status, out } = run(script, {}, resetArgs(script));
 
     expect(status).toBe(1);
-    expect(out).toMatch(/maintenance:purge failed/);
+    expect(out).toMatch(/DATABASE_PATH is not set/);
+  });
+
+  it('exits non-zero when the dev and test paths are identical', () => {
+    const file = path.join(tmp, 'same.sqlite');
+
+    const { status, out } = run(
+      script,
+      { DATABASE_PATH: file, TEST_DATABASE_PATH: file },
+      resetArgs(script),
+    );
+
+    expect(status).toBe(1);
+    expect(out).toMatch(/must be different files/);
+    expect(existsSync(file)).toBe(false);
+  });
+
+  it('exits non-zero when the path is under public/', () => {
+    const file = path.join(tmp, 'public', 'db.sqlite');
+
+    const { status, out } = run(script, { DATABASE_PATH: file }, resetArgs(script));
+
+    expect(status).toBe(1);
+    expect(out).toMatch(/public\//);
+    expect(existsSync(file)).toBe(false);
   });
 });
 
-it('npm run audit:verify exits 0 on an intact log and 1 after tampering', () => {
+describe('PostgreSQL migration and purge scripts', () => {
+  it.each([
+    ['migrate', 'DATABASE_MIGRATOR_URL'],
+    ['purge', 'DATABASE_URL'],
+  ] as const)('%s refuses missing and invalid connection settings', (script, key) => {
+    for (const env of [{}, { [key]: 'file:///tmp/legacy.sqlite' }]) {
+      const { status, out } = run(script, env);
+      expect(status).toBe(1);
+      expect(out).toContain(`Set ${key} to a PostgreSQL`);
+    }
+  });
+
+  it('runs migrations idempotently on a valid database', async () => {
+    const db = await createDb();
+    const env = { DATABASE_MIGRATOR_URL: db.$client.options.connectionString! };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const { status, out } = run('migrate', env);
+      expect(out).toContain('PostgreSQL schema is up to date');
+      expect(status).toBe(0);
+    }
+    expect(
+      (await db.$client.query('SELECT version FROM securedesk_migrations ORDER BY version')).rows,
+    ).toEqual([{ version: 0 }, { version: 1 }]);
+  });
+
+  it('purges a migrated database and reports how much it removed', async () => {
+    const db = await createDb();
+    const { status, out } = run('purge', {
+      DATABASE_URL: appUrl(db.$client.options.connectionString!),
+    });
+    expect(status).toBe(0);
+    expect(out).toContain(
+      'maintenance:purge OK - removed 0 login attempts, 0 CAPTCHA challenges, 0 security events',
+    );
+  });
+
+  it('exits non-zero if a required table is missing', async () => {
+    const db = await createDb();
+    await db.$client.query('DROP TABLE login_attempts');
+    const { status, out } = run('purge', {
+      DATABASE_URL: appUrl(db.$client.options.connectionString!),
+    });
+    expect(status).toBe(1);
+    expect(out).toContain('maintenance:purge failed');
+  });
+});
+
+const appUrl = (url: string) => databaseUrl('DATABASE_URL', new URL(url).pathname.slice(1));
+
+it('npm run audit:verify exits 0 on an intact log and 1 after tampering', async () => {
   const filename = path.join(tmp, 'audit.sqlite');
-  const db = createDb(filename);
+  const db = await createDb(filename);
   try {
-    runMigrations(db);
-    const row = appendAuditEntry(db, {
+    const row = await appendAuditEntry(db, {
       action: 'AUTH_LOGIN_FAILURE',
       outcome: 'FAILURE',
       details: { reason: 'BAD_CREDENTIALS' },
@@ -127,11 +138,14 @@ it('npm run audit:verify exits 0 on an intact log and 1 after tampering', () => 
         env: {
           PATH: process.env.PATH ?? '',
           NODE_ENV: 'development',
-          DATABASE_PATH: filename,
+          DATABASE_URL: databaseUrl(
+            'DATABASE_URL',
+            new URL(db.$client.options.connectionString!).pathname.slice(1),
+          ),
           E2E_DATABASE_PATH: '',
           TEST_DATABASE_PATH: path.join(tmp, 'test.sqlite'),
           AUDIT_ANCHOR_PATH: '',
-          ALERT_FILE_PATH: '',
+          ALERT_FILE_PATH: path.join(tmp, 'alerts', 'security-alerts.jsonl'),
           ALERT_WEBHOOK_URL: '',
         },
         encoding: 'utf8',
@@ -140,10 +154,11 @@ it('npm run audit:verify exits 0 on an intact log and 1 after tampering', () => 
     expect(intact.stdout).toContain('"status":"INTACT"');
     expect(intact.status).toBe(0);
 
-    db.$client.exec('DROP TRIGGER audit_log_no_update');
-    db.$client
-      .prepare('UPDATE audit_log SET description = ? WHERE seq = ?')
-      .run('Modified fixture', row.seq);
+    await db.$client.query('ALTER TABLE audit_log DISABLE TRIGGER audit_log_no_update_or_delete');
+    await db.$client.query('UPDATE audit_log SET description = $1 WHERE seq = $2', [
+      'Modified fixture',
+      row.seq,
+    ]);
     const tampered = runVerify();
     expect(tampered.stdout).toContain('"status":"TAMPERED"');
     expect(tampered.status).toBe(1);
@@ -151,7 +166,7 @@ it('npm run audit:verify exits 0 on an intact log and 1 after tampering', () => 
       '"severity":"CRITICAL"',
     );
   } finally {
-    db.$client.close();
+    await db.$client.end();
   }
 });
 
@@ -169,7 +184,7 @@ describe('reset-db script', () => {
 
   it('prints which file it removed', () => {
     const file = path.join(tmp, 'dev.sqlite');
-    expect(run('migrate', { DATABASE_PATH: file }).status).toBe(0);
+    writeFileSync(file, 'legacy fixture');
 
     const { status, out } = run('reset-db', { DATABASE_PATH: file }, ['dev']);
 
@@ -283,17 +298,25 @@ describe('npm run db:reset:dev / db:reset:test', () => {
 });
 
 describe('the test database can be built from nothing with npm scripts', () => {
-  it('db:reset:test, db:migrate:test and db:seed:test work in that order, never touching the dev file', () => {
+  it('db:reset:test, db:migrate:test and db:seed:test work in that order, never touching the dev file', async () => {
     const dev = path.join(tmp, 'dev.sqlite');
     const testDb = path.join(tmp, 'data', 'test.sqlite');
-    const env = { DATABASE_PATH: dev, TEST_DATABASE_PATH: testDb };
+    const db = await createDb();
+    const env = {
+      DATABASE_PATH: dev,
+      TEST_DATABASE_PATH: testDb,
+      DATABASE_MIGRATOR_URL: db.$client.options.connectionString!,
+    };
 
     for (const name of ['db:reset:test', 'db:migrate:test', 'db:seed:test']) {
       const { status, out } = runNpmScript(name, env);
       expect({ name, status, out: status === 0 ? '' : out }).toEqual({ name, status: 0, out: '' });
     }
 
-    expect(existsSync(testDb)).toBe(true);
+    expect(
+      (await db.$client.query('SELECT count(*)::int AS count FROM users')).rows[0]?.count,
+    ).toBe(7);
+    expect(existsSync(testDb)).toBe(false);
     expect(existsSync(dev)).toBe(false);
   });
 

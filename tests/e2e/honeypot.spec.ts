@@ -1,6 +1,5 @@
-import Database from 'better-sqlite3';
+import { withE2eDatabase } from './database';
 import { expect, test } from '@playwright/test';
-import { E2E_DATABASE_PATH } from './helpers';
 
 test('SEC-50/SEC-49: keyboard users skip the honeypot and a bot-filled value is trapped', async ({
   page,
@@ -33,29 +32,22 @@ test('SEC-50/SEC-49: keyboard users skip the honeypot and a bot-filled value is 
   await page.getByRole('button', { name: 'Sign in' }).click();
 
   await expect(page.getByRole('alert')).toHaveText('Login lub hasło niepoprawne');
-  const database = new Database(E2E_DATABASE_PATH, { readonly: true });
-  try {
-    expect(
-      database
-        .prepare(
-          `SELECT kind, outcome, login_normalized
-             FROM login_attempts
-            WHERE ip_key = ?
-            ORDER BY occurred_at DESC
-            LIMIT 1`,
-        )
-        .get('198.51.100.240'),
-    ).toEqual({ kind: 'HONEYPOT', outcome: 'FAILED', login_normalized: null });
-    expect(
-      database
-        .prepare(
-          `SELECT type, severity
-             FROM security_events
-            WHERE ip_key = ? AND type = 'HONEYPOT_TRIGGERED'`,
-        )
-        .get('198.51.100.240'),
-    ).toEqual({ type: 'HONEYPOT_TRIGGERED', severity: 'WARNING' });
-  } finally {
-    database.close();
-  }
+  await withE2eDatabase(async (client) => {
+    const attempts = await client.query(
+      `SELECT kind, outcome, login_normalized FROM login_attempts
+        WHERE ip_key = $1 ORDER BY sequence DESC LIMIT 1`,
+      ['198.51.100.240'],
+    );
+    expect(attempts.rows[0]).toEqual({
+      kind: 'HONEYPOT',
+      outcome: 'FAILED',
+      login_normalized: null,
+    });
+    const events = await client.query(
+      `SELECT type, severity FROM security_events
+        WHERE ip_key = $1 AND type = 'HONEYPOT_TRIGGERED'`,
+      ['198.51.100.240'],
+    );
+    expect(events.rows[0]).toEqual({ type: 'HONEYPOT_TRIGGERED', severity: 'WARNING' });
+  });
 });

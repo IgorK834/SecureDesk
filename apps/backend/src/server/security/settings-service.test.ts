@@ -1,13 +1,13 @@
+import { createTestDb as createDb } from '../../../../../tests/helpers/postgres';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { eq } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { FakeClock } from '../../../../../tests/helpers/fake-clock';
-import { createDb } from '../db/connection';
+
 import type { AppDb } from '../db/connection';
-import { createMigratedDb, insertUser, sqliteCode } from '../db/__fixtures__/test-db';
-import { runMigrations } from '../db/migrate';
+import { createMigratedDb, insertUser, postgresCode } from '../db/__fixtures__/test-db';
 import { securitySettings } from '../db/schema';
 import { seedSecuritySettings } from '../db/seeds/security-settings';
 import { MAX_IDLE_TIMEOUT_MINUTES, MAX_PASSWORD_AGE_DAYS, SecuritySettingsPatch } from './schemas';
@@ -19,19 +19,19 @@ const fakeClock = new FakeClock(T0);
 
 let db: AppDb;
 let adminId: string;
-beforeEach(() => {
+beforeEach(async () => {
   fakeClock.set(T0);
   fakeClock.install();
-  db = createMigratedDb();
-  adminId = insertUser(db, { login: 'ADMIN' });
+  db = await createMigratedDb();
+  adminId = await insertUser(db, { login: 'ADMIN' });
 });
-afterEach(() => {
+afterEach(async () => {
   fakeClock.uninstall();
-  db.$client.close();
+  await db.$client.end();
 });
 
-const row = () => db.select().from(securitySettings).get();
-const rows = () => db.select().from(securitySettings).all();
+const row = async () => (await db.select().from(securitySettings))[0];
+const rows = async () => await db.select().from(securitySettings);
 
 /** Every setting away from its default, so a patch that disturbs another one is visible. */
 const CUSTOM = {
@@ -46,9 +46,9 @@ const CUSTOM = {
 };
 
 describe('updateSecuritySettings', () => {
-  beforeEach(() => {
-    db.transaction((tx) => seedSecuritySettings(tx));
-    db.update(securitySettings).set(CUSTOM).run();
+  beforeEach(async () => {
+    await db.transaction(async (tx) => await seedSecuritySettings(tx));
+    await db.update(securitySettings).set(CUSTOM);
   });
 
   it.each([
@@ -60,15 +60,15 @@ describe('updateSecuritySettings', () => {
     ['ipFailedAttemptLimit', 500],
     ['sprayingDistinctLoginThreshold', 3],
     ['securityEventRetentionDays', 365],
-  ] as const)('changes %s and leaves the other seven as they were', (key, value) => {
-    const result = updateSecuritySettings(db, adminId, { [key]: value });
+  ] as const)('changes %s and leaves the other seven as they were', async (key, value) => {
+    const result = await updateSecuritySettings(db, adminId, { [key]: value });
 
     expect(result).toStrictEqual({ ...CUSTOM, [key]: value });
-    expect(getSecuritySettings(db)).toStrictEqual({ ...CUSTOM, [key]: value });
+    expect(await getSecuritySettings(db)).toStrictEqual({ ...CUSTOM, [key]: value });
   });
 
-  it('changes several settings in one call', () => {
-    const result = updateSecuritySettings(db, adminId, {
+  it('changes several settings in one call', async () => {
+    const result = await updateSecuritySettings(db, adminId, {
       minPasswordLength: 16,
       sessionIdleTimeoutMinutes: 10,
     });
@@ -80,138 +80,148 @@ describe('updateSecuritySettings', () => {
     });
   });
 
-  it('turns password expiry off with null, and on again with a number', () => {
+  it('turns password expiry off with null, and on again with a number', async () => {
     expect(
-      updateSecuritySettings(db, adminId, { passwordMaxAgeDays: null }).passwordMaxAgeDays,
+      (await updateSecuritySettings(db, adminId, { passwordMaxAgeDays: null })).passwordMaxAgeDays,
     ).toBeNull();
-    expect(updateSecuritySettings(db, adminId, { passwordMaxAgeDays: 45 }).passwordMaxAgeDays).toBe(
-      45,
-    );
+    expect(
+      (await updateSecuritySettings(db, adminId, { passwordMaxAgeDays: 45 })).passwordMaxAgeDays,
+    ).toBe(45);
   });
 
-  it('records who changed the settings and when', () => {
+  it('records who changed the settings and when', async () => {
     fakeClock.set(new Date('2030-06-01T12:00:00.000Z'));
 
-    updateSecuritySettings(db, adminId, { minPasswordLength: 16 });
+    await updateSecuritySettings(db, adminId, { minPasswordLength: 16 });
 
-    expect(row()).toMatchObject({
+    expect(await row()).toMatchObject({
       updatedBy: adminId,
       updatedAt: new Date('2030-06-01T12:00:00.000Z'),
     });
   });
 
-  it('records the latest change, not the first', () => {
-    const other = insertUser(db, { login: 'second.admin' });
-    updateSecuritySettings(db, adminId, { minPasswordLength: 16 });
+  it('records the latest change, not the first', async () => {
+    const other = await insertUser(db, { login: 'second.admin' });
+    await updateSecuritySettings(db, adminId, { minPasswordLength: 16 });
     fakeClock.advance(60_000);
 
-    updateSecuritySettings(db, other, { minPasswordLength: 18 });
+    await updateSecuritySettings(db, other, { minPasswordLength: 18 });
 
-    expect(row()).toMatchObject({ updatedBy: other, updatedAt: new Date(T0.getTime() + 60_000) });
+    expect(await row()).toMatchObject({
+      updatedBy: other,
+      updatedAt: new Date(T0.getTime() + 60_000),
+    });
   });
 
-  it('keeps the single row: a second change updates it and adds none', () => {
-    updateSecuritySettings(db, adminId, { minPasswordLength: 16 });
-    updateSecuritySettings(db, adminId, { minPasswordLength: 18 });
+  it('keeps the single row: a second change updates it and adds none', async () => {
+    await updateSecuritySettings(db, adminId, { minPasswordLength: 16 });
+    await updateSecuritySettings(db, adminId, { minPasswordLength: 18 });
 
-    expect(rows()).toHaveLength(1);
-    expect(row()?.id).toBe(1);
+    expect(await rows()).toHaveLength(1);
+    expect((await row())?.id).toBe(1);
   });
 
-  it('applies a change that sets a value the row already has, still recording the change', () => {
+  it('applies a change that sets a value the row already has, still recording the change', async () => {
     fakeClock.advance(1000);
 
-    updateSecuritySettings(db, adminId, { minPasswordLength: CUSTOM.minPasswordLength });
+    await updateSecuritySettings(db, adminId, { minPasswordLength: CUSTOM.minPasswordLength });
 
-    expect(getSecuritySettings(db)).toStrictEqual(CUSTOM);
-    expect(row()?.updatedAt).toStrictEqual(new Date(T0.getTime() + 1000));
+    expect(await getSecuritySettings(db)).toStrictEqual(CUSTOM);
+    expect((await row())?.updatedAt).toStrictEqual(new Date(T0.getTime() + 1000));
   });
 });
 
 describe('updateSecuritySettings on a database that has no settings row', () => {
-  it('starts from the defaults, applies the patch and creates the one row', () => {
-    expect(rows()).toHaveLength(0);
+  it('starts from the defaults, applies the patch and creates the one row', async () => {
+    expect(await rows()).toHaveLength(0);
 
-    const result = updateSecuritySettings(db, adminId, { sessionIdleTimeoutMinutes: 5 });
+    const result = await updateSecuritySettings(db, adminId, { sessionIdleTimeoutMinutes: 5 });
 
     expect(result).toStrictEqual({ ...DEFAULT_SECURITY_SETTINGS, sessionIdleTimeoutMinutes: 5 });
-    expect(rows()).toHaveLength(1);
-    expect(row()).toMatchObject({ id: 1, updatedBy: adminId, updatedAt: T0 });
+    expect(await rows()).toHaveLength(1);
+    expect(await row()).toMatchObject({ id: 1, updatedBy: adminId, updatedAt: T0 });
   });
 });
 
 describe('getSecuritySettings', () => {
-  it('sees a change at once, because nothing is cached between calls', () => {
-    updateSecuritySettings(db, adminId, { minPasswordLength: 16 });
-    expect(getSecuritySettings(db).minPasswordLength).toBe(16);
+  it('sees a change at once, because nothing is cached between calls', async () => {
+    await updateSecuritySettings(db, adminId, { minPasswordLength: 16 });
+    expect((await getSecuritySettings(db)).minPasswordLength).toBe(16);
 
-    db.update(securitySettings)
+    await db
+      .update(securitySettings)
       .set({ minPasswordLength: 24 })
-      .where(eq(securitySettings.id, 1))
-      .run();
+      .where(eq(securitySettings.id, 1));
 
-    expect(getSecuritySettings(db).minPasswordLength).toBe(24);
+    expect((await getSecuritySettings(db)).minPasswordLength).toBe(24);
   });
 
-  it('answers with the defaults before anything was ever stored', () => {
-    expect(getSecuritySettings(db)).toStrictEqual(DEFAULT_SECURITY_SETTINGS);
+  it('answers with the defaults before anything was ever stored', async () => {
+    expect(await getSecuritySettings(db)).toStrictEqual(DEFAULT_SECURITY_SETTINGS);
   });
 });
 
 // SEC-23: Zod is the first line, but the rule "never below 12" must hold even when something
 // above the service forgets it, so the database is the second.
 describe('the floor of 12 characters, without Zod in front', () => {
-  beforeEach(() => {
-    db.transaction((tx) => seedSecuritySettings(tx));
+  beforeEach(async () => {
+    await db.transaction(async (tx) => await seedSecuritySettings(tx));
   });
 
-  it('is refused by the database, and the stored value does not move', () => {
-    updateSecuritySettings(db, adminId, { minPasswordLength: 16 });
+  it('is refused by the database, and the stored value does not move', async () => {
+    await updateSecuritySettings(db, adminId, { minPasswordLength: 16 });
 
-    const error = (() => {
+    const error = await (async () => {
       try {
-        updateSecuritySettings(db, adminId, { minPasswordLength: 11 });
+        await updateSecuritySettings(db, adminId, { minPasswordLength: 11 });
       } catch (caught) {
         return caught;
       }
       throw new Error('a length of 11 was accepted');
     })();
 
-    expect(sqliteCode(error)).toBe('SQLITE_CONSTRAINT_CHECK');
-    expect(getSecuritySettings(db).minPasswordLength).toBe(16);
+    expect(postgresCode(error)).toBe('23514');
+    expect((await getSecuritySettings(db)).minPasswordLength).toBe(16);
   });
 
-  it('is refused on a database with no settings row too, and creates no row', () => {
-    db.delete(securitySettings).run();
+  it('is refused on a database with no settings row too, and creates no row', async () => {
+    await db.delete(securitySettings);
 
-    expect(() => updateSecuritySettings(db, adminId, { minPasswordLength: 11 })).toThrow();
+    await expect(
+      (async () => await updateSecuritySettings(db, adminId, { minPasswordLength: 11 }))(),
+    ).rejects.toThrow();
 
-    expect(rows()).toHaveLength(0);
+    expect(await rows()).toHaveLength(0);
   });
 
-  it('rolls the whole change back when one value is refused', () => {
-    expect(() =>
-      updateSecuritySettings(db, adminId, { minPasswordLength: 11, sessionIdleTimeoutMinutes: 5 }),
-    ).toThrow();
+  it('rolls the whole change back when one value is refused', async () => {
+    await expect(
+      (async () =>
+        await updateSecuritySettings(db, adminId, {
+          minPasswordLength: 11,
+          sessionIdleTimeoutMinutes: 5,
+        }))(),
+    ).rejects.toThrow();
 
-    expect(getSecuritySettings(db)).toStrictEqual(DEFAULT_SECURITY_SETTINGS);
-    expect(row()?.updatedBy).toBeNull();
+    expect(await getSecuritySettings(db)).toStrictEqual(DEFAULT_SECURITY_SETTINGS);
+    expect((await row())?.updatedBy).toBeNull();
   });
 
-  it('refuses a change attributed to an account that does not exist', () => {
-    expect(() =>
-      updateSecuritySettings(db, 'no-such-account', { sessionIdleTimeoutMinutes: 5 }),
-    ).toThrow();
+  it('refuses a change attributed to an account that does not exist', async () => {
+    await expect(
+      (async () =>
+        await updateSecuritySettings(db, 'no-such-account', { sessionIdleTimeoutMinutes: 5 }))(),
+    ).rejects.toThrow();
 
-    expect(getSecuritySettings(db)).toStrictEqual(DEFAULT_SECURITY_SETTINGS);
+    expect(await getSecuritySettings(db)).toStrictEqual(DEFAULT_SECURITY_SETTINGS);
   });
 });
 
 // SEC-37: the ranges of the login-protection settings are enforced twice, by Zod in front of the
 // service and by the CHECK constraints behind it, so a bug above the service cannot store N = 2.
 describe('SEC-37 the login-protection ranges, without Zod in front', () => {
-  beforeEach(() => {
-    db.transaction((tx) => seedSecuritySettings(tx));
+  beforeEach(async () => {
+    await db.transaction(async (tx) => await seedSecuritySettings(tx));
   });
 
   it.each([
@@ -223,18 +233,18 @@ describe('SEC-37 the login-protection ranges, without Zod in front', () => {
     ['sprayingDistinctLoginThreshold', 51],
     ['securityEventRetentionDays', 6],
     ['securityEventRetentionDays', 366],
-  ] as const)('refuses %s = %i and leaves the stored value alone', (key, value) => {
-    const error = (() => {
+  ] as const)('refuses %s = %i and leaves the stored value alone', async (key, value) => {
+    const error = await (async () => {
       try {
-        updateSecuritySettings(db, adminId, { [key]: value });
+        await updateSecuritySettings(db, adminId, { [key]: value });
       } catch (caught) {
         return caught;
       }
       throw new Error(`${key} = ${value} was accepted`);
     })();
 
-    expect(sqliteCode(error)).toBe('SQLITE_CONSTRAINT_CHECK');
-    expect(getSecuritySettings(db)).toStrictEqual(DEFAULT_SECURITY_SETTINGS);
+    expect(postgresCode(error)).toBe('23514');
+    expect(await getSecuritySettings(db)).toStrictEqual(DEFAULT_SECURITY_SETTINGS);
   });
 
   it.each([
@@ -246,8 +256,8 @@ describe('SEC-37 the login-protection ranges, without Zod in front', () => {
     ['sprayingDistinctLoginThreshold', 50],
     ['securityEventRetentionDays', 7],
     ['securityEventRetentionDays', 365],
-  ] as const)('accepts the bound %s = %i', (key, value) => {
-    expect(updateSecuritySettings(db, adminId, { [key]: value })[key]).toBe(value);
+  ] as const)('accepts the bound %s = %i', async (key, value) => {
+    expect((await updateSecuritySettings(db, adminId, { [key]: value }))[key]).toBe(value);
   });
 });
 
@@ -260,19 +270,18 @@ describe('persistence across a restart', () => {
   });
   afterEach(() => rmSync(directory, { recursive: true, force: true }));
 
-  it('returns the values that were saved, from a fresh connection to the same file', () => {
+  it('returns the values that were saved, from a fresh connection to the same file', async () => {
     const file = path.join(directory, 'restart.sqlite');
-    const before = createDb(file);
-    runMigrations(before);
-    const admin = insertUser(before, { login: 'ADMIN' });
-    updateSecuritySettings(before, admin, CUSTOM);
-    before.$client.close();
+    const before = await createDb(file);
+    const admin = await insertUser(before, { login: 'ADMIN' });
+    await updateSecuritySettings(before, admin, CUSTOM);
+    await before.$client.end();
 
-    const after = createDb(file);
+    const after = await createDb(file);
     try {
-      expect(getSecuritySettings(after)).toStrictEqual(CUSTOM);
+      expect(await getSecuritySettings(after)).toStrictEqual(CUSTOM);
     } finally {
-      after.$client.close();
+      await after.$client.end();
     }
   });
 });

@@ -32,10 +32,10 @@ setUpSharedTestDb();
 const fakeClock = new FakeClock(T0);
 let ids: Record<string, string>;
 
-beforeEach(() => {
+beforeEach(async () => {
   fakeClock.set(T0);
   fakeClock.install();
-  ids = seedWorld(db);
+  ids = await seedWorld(db);
   vi.spyOn(console, 'info').mockImplementation(() => undefined);
 });
 
@@ -50,15 +50,16 @@ const request = (path = '/api/test', init?: ConstructorParameters<typeof NextReq
 // NextRequest takes its own RequestInit, narrower than the DOM one.
 type RequestInitOf = NonNullable<ConstructorParameters<typeof NextRequest>[1]>;
 
-const withCookie = (
+const withCookie = async (
   token: string,
   init: Omit<RequestInitOf, 'headers'> & { headers?: Record<string, string> } = {},
 ) => {
-  const session = db
-    .select({ id: sessions.id })
-    .from(sessions)
-    .where(eq(sessions.tokenHash, hashSessionToken(token)))
-    .get();
+  const session = (
+    await db
+      .select({ id: sessions.id })
+      .from(sessions)
+      .where(eq(sessions.tokenHash, hashSessionToken(token)))
+  )[0];
   return {
     ...init,
     headers: {
@@ -239,8 +240,8 @@ describe('error mapping', () => {
     const route = defineRoute({
       name: 'test.route',
       auth: 'public',
-      handler: () => {
-        db.$client.prepare('SELECT * FROM table_that_does_not_exist').all(); // throws here
+      handler: async () => {
+        await db.$client.query('SELECT * FROM table_that_does_not_exist'); // throws here
         return new Response();
       },
     });
@@ -262,7 +263,7 @@ describe('authentication, stage and permission', () => {
   ])('a users:read route answers %s with %i', async (_, status, login, body) => {
     secretHandler.mockClear();
     const client = createApiClient();
-    if (login) client.signIn(signInAs(db, ids[login] as string));
+    if (login) client.signIn(await signInAs(db, ids[login] as string));
 
     const response = await client.get({ GET: adminRoute }, '/api/admin/users');
     const text = await response.text();
@@ -280,7 +281,7 @@ describe('authentication, stage and permission', () => {
 
   it('refuses a session that still owes a password change with 403 AUTH_PASSWORD_CHANGE_REQUIRED', async () => {
     const client = createApiClient().signIn(
-      signInAs(db, ids.ADMIN as string, 'INITIAL_PASSWORD_CHANGE'),
+      await signInAs(db, ids.ADMIN as string, 'INITIAL_PASSWORD_CHANGE'),
     );
 
     const response = await client.get({ GET: adminRoute }, '/api/admin/users');
@@ -297,7 +298,7 @@ describe('authentication, stage and permission', () => {
       auth: { stages: ['INITIAL_PASSWORD_CHANGE'] },
       handler: () => new Response('ok'),
     });
-    const token = signInAs(db, ids.guest1 as string, 'INITIAL_PASSWORD_CHANGE');
+    const token = await signInAs(db, ids.guest1 as string, 'INITIAL_PASSWORD_CHANGE');
 
     const response = await createApiClient()
       .signIn(token)
@@ -307,40 +308,40 @@ describe('authentication, stage and permission', () => {
   });
 
   it('reads permissions from the database on every request: removing one from a role applies at once, without a new login', async () => {
-    const client = createApiClient().signIn(signInAs(db, ids.ADMIN as string));
+    const client = createApiClient().signIn(await signInAs(db, ids.ADMIN as string));
     expect((await client.get({ GET: adminRoute }, '/api/admin/users')).status).toBe(200);
 
-    db.delete(rolePermissions)
+    await db
+      .delete(rolePermissions)
       .where(
         and(
           eq(rolePermissions.roleId, ROLES.ADMINISTRATOR),
           eq(rolePermissions.permissionId, PERMISSIONS.USERS_READ),
         ),
-      )
-      .run();
+      );
 
     // Same cookie, same session: the very next request is refused.
     expect((await client.get({ GET: adminRoute }, '/api/admin/users')).status).toBe(403);
   });
 
   it('applies a permission added to a role on the next request too', async () => {
-    const client = createApiClient().signIn(signInAs(db, ids.guest1 as string));
+    const client = createApiClient().signIn(await signInAs(db, ids.guest1 as string));
     expect((await client.get({ GET: adminRoute }, '/api/admin/users')).status).toBe(403);
 
-    db.insert(rolePermissions)
-      .values({ roleId: ROLES.GUEST, permissionId: PERMISSIONS.USERS_READ })
-      .run();
+    await db
+      .insert(rolePermissions)
+      .values({ roleId: ROLES.GUEST, permissionId: PERMISSIONS.USERS_READ });
 
     expect((await client.get({ GET: adminRoute }, '/api/admin/users')).status).toBe(200);
   });
 
   it('never allows a permission code that is not defined, even if the database grants it to the role', async () => {
-    db.insert(permissions)
-      .values({ id: 'made:up', code: 'made:up', description: 'not in PERMISSIONS' })
-      .run();
-    db.insert(rolePermissions)
-      .values({ roleId: ROLES.ADMINISTRATOR, permissionId: 'made:up' })
-      .run();
+    await db
+      .insert(permissions)
+      .values({ id: 'made:up', code: 'made:up', description: 'not in PERMISSIONS' });
+    await db
+      .insert(rolePermissions)
+      .values({ roleId: ROLES.ADMINISTRATOR, permissionId: 'made:up' });
     const route = defineRoute({
       name: 'test.unknown',
       auth: { stages: ['FULLY_AUTHENTICATED'], permission: 'made:up' as PermissionCode },
@@ -348,7 +349,7 @@ describe('authentication, stage and permission', () => {
     });
 
     const response = await createApiClient()
-      .signIn(signInAs(db, ids.ADMIN as string))
+      .signIn(await signInAs(db, ids.ADMIN as string))
       .get({ GET: route }, '/api/anything');
 
     expect(response.status).toBe(403);
@@ -366,7 +367,7 @@ describe('authentication, stage and permission', () => {
     const statusFor = async (login: string) =>
       (
         await createApiClient()
-          .signIn(signInAs(db, ids[login] as string))
+          .signIn(await signInAs(db, ids[login] as string))
           .get({ GET: route }, '/api/anything')
       ).status;
 
@@ -383,7 +384,7 @@ describe('authentication, stage and permission', () => {
     });
 
     const response = await createApiClient()
-      .signIn(signInAs(db, ids.ADMIN as string))
+      .signIn(await signInAs(db, ids.ADMIN as string))
       .get({ GET: route }, '/api/anything');
 
     expect(response.status).toBe(403);
@@ -397,7 +398,7 @@ describe('authentication, stage and permission', () => {
     });
 
     expect((await route(request())).status).toBe(200);
-    expect((await route(request('/api/x', withCookie('A'.repeat(43))))).status).toBe(200);
+    expect((await route(request('/api/x', await withCookie('A'.repeat(43))))).status).toBe(200);
   });
 });
 
@@ -415,7 +416,7 @@ describe('state-changing route CSRF enforcement (SEC-24)', () => {
         auth: { stages: ['FULLY_AUTHENTICATED'] },
         handler,
       });
-      const created = createSession(db, ids.guest1 as string, 'FULLY_AUTHENTICATED');
+      const created = await createSession(db, ids.guest1 as string, 'FULLY_AUTHENTICATED');
       const client = createApiClient().signIn({
         token: created.token,
         csrfToken: csrfTokenForSession(created.session.id),
@@ -430,32 +431,34 @@ describe('state-changing route CSRF enforcement (SEC-24)', () => {
       });
       expect(handler).not.toHaveBeenCalled();
       expect(
-        db.select().from(sessions).where(eq(sessions.id, created.session.id)).get()?.lastActivityAt,
+        (await db.select().from(sessions).where(eq(sessions.id, created.session.id)))[0]
+          ?.lastActivityAt,
       ).toStrictEqual(T0);
     },
   );
 });
 
 describe('activity recording', () => {
-  function open(login = 'ADMIN') {
-    const { token, session } = createSession(db, ids[login] as string, 'FULLY_AUTHENTICATED');
+  async function open(login = 'ADMIN') {
+    const { token, session } = await createSession(db, ids[login] as string, 'FULLY_AUTHENTICATED');
     return { token, id: session.id };
   }
-  const lastActivityOf = (id: string) =>
-    db.select().from(sessions).where(eq(sessions.id, id)).get()?.lastActivityAt;
-  const call = (token: string) => adminRoute(request('/api/admin/users', withCookie(token)));
+  const lastActivityOf = async (id: string) =>
+    (await db.select().from(sessions).where(eq(sessions.id, id)))[0]?.lastActivityAt;
+  const call = async (token: string) =>
+    adminRoute(request('/api/admin/users', await withCookie(token)));
 
   it('counts an admitted request as activity, so the idle clock restarts', async () => {
-    const { token, id } = open();
+    const { token, id } = await open();
     fakeClock.advance(10 * MINUTE_MS);
 
     expect((await call(token)).status).toBe(200);
 
-    expect(lastActivityOf(id)).toStrictEqual(new Date(T0.getTime() + 10 * MINUTE_MS));
+    expect(await lastActivityOf(id)).toStrictEqual(new Date(T0.getTime() + 10 * MINUTE_MS));
   });
 
   it('keeps a session alive while it is used regularly, until the 12-hour limit ends it regardless', async () => {
-    const { token } = open();
+    const { token } = await open();
 
     for (let elapsed = 10; elapsed < 12 * 60; elapsed += 10) {
       fakeClock.set(new Date(T0.getTime() + elapsed * MINUTE_MS));
@@ -473,11 +476,11 @@ describe('activity recording', () => {
     ['a wrong stage', 'ADMIN'],
   ])('never extends a session on a refusal for %s', async (_, login) => {
     const stage = login === 'ADMIN' ? 'INITIAL_PASSWORD_CHANGE' : 'FULLY_AUTHENTICATED';
-    const { token, session } = createSession(db, ids[login] as string, stage);
+    const { token, session } = await createSession(db, ids[login] as string, stage);
     fakeClock.advance(10 * MINUTE_MS);
 
     expect((await call(token)).status).toBe(403);
-    expect(lastActivityOf(session.id)).toStrictEqual(T0);
+    expect(await lastActivityOf(session.id)).toStrictEqual(T0);
 
     // 16 minutes after the last real activity, only 6 after the refused request.
     fakeClock.advance(6 * MINUTE_MS);
@@ -485,11 +488,11 @@ describe('activity recording', () => {
   });
 
   it('does not touch a stored session when the token is unknown', async () => {
-    const { id } = open();
+    const { id } = await open();
 
     expect((await call('A'.repeat(43))).status).toBe(401);
 
-    expect(lastActivityOf(id)).toStrictEqual(T0);
+    expect(await lastActivityOf(id)).toStrictEqual(T0);
   });
 
   it('counts an authorized request as activity even when its input is then refused', async () => {
@@ -499,13 +502,13 @@ describe('activity recording', () => {
       body: z.object({ a: z.string() }).strict(),
       handler: () => new Response('ok'),
     });
-    const { token, id } = open();
+    const { token, id } = await open();
     fakeClock.advance(5 * MINUTE_MS);
 
     const response = await route(
       request(
         '/api/x',
-        withCookie(token, {
+        await withCookie(token, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: '{"wrong":1}',
@@ -514,7 +517,7 @@ describe('activity recording', () => {
     );
 
     expect(response.status).toBe(400);
-    expect(lastActivityOf(id)).toStrictEqual(new Date(T0.getTime() + 5 * MINUTE_MS));
+    expect(await lastActivityOf(id)).toStrictEqual(new Date(T0.getTime() + 5 * MINUTE_MS));
   });
 });
 
@@ -528,7 +531,7 @@ describe('input validation', () => {
     handler,
   });
 
-  const signedIn = () => createApiClient().signIn(signInAs(db, ids.guest1 as string));
+  const signedIn = async () => createApiClient().signIn(await signInAs(db, ids.guest1 as string));
   const json = (title: unknown) => ({ json: { title } });
 
   beforeEach(() => {
@@ -536,7 +539,7 @@ describe('input validation', () => {
   });
 
   it('hands the handler the parsed body', async () => {
-    const response = await signedIn().post({ POST: bodyRoute }, '/api/x', json('hello'));
+    const response = await (await signedIn()).post({ POST: bodyRoute }, '/api/x', json('hello'));
 
     expect(response.status).toBe(200);
     expect(await response.json()).toStrictEqual({ title: 'hello' });
@@ -552,7 +555,7 @@ describe('input validation', () => {
     ],
     ['an empty body', { body: '', headers: { 'content-type': 'application/json' } }],
   ])('refuses %s with a 400 that says nothing about the cause', async (_, options) => {
-    const response = await signedIn().post({ POST: bodyRoute }, '/api/x', options);
+    const response = await (await signedIn()).post({ POST: bodyRoute }, '/api/x', options);
 
     expect(response.status).toBe(400);
     expect(await response.text()).toBe(INVALID);
@@ -563,7 +566,9 @@ describe('input validation', () => {
   it.each(['text/plain', 'application/x-www-form-urlencoded', 'application/vnd.api+json', ''])(
     'refuses a valid body sent as "%s"',
     async (contentType) => {
-      const response = await signedIn().post({ POST: bodyRoute }, '/api/x', {
+      const response = await (
+        await signedIn()
+      ).post({ POST: bodyRoute }, '/api/x', {
         body: '{"title":"x"}',
         headers: { 'content-type': contentType },
       });
@@ -597,7 +602,7 @@ describe('input validation', () => {
       handler,
     });
 
-    const response = await signedIn().post({ POST: route }, '/api/admin/x', json(1));
+    const response = await (await signedIn()).post({ POST: route }, '/api/admin/x', json(1));
 
     expect(response.status).toBe(403);
   });
@@ -608,7 +613,9 @@ describe('input validation', () => {
     });
 
     it('accepts a body of exactly the limit', async () => {
-      const response = await signedIn().post({ POST: bodyRoute }, '/api/x', sized(MAX_BODY_BYTES));
+      const response = await (
+        await signedIn()
+      ).post({ POST: bodyRoute }, '/api/x', sized(MAX_BODY_BYTES));
 
       expect(response.status).toBe(200);
     });
@@ -638,7 +645,7 @@ describe('input validation', () => {
           if (pulled >= 1000) controller.close();
         },
       });
-      const { token } = createSession(db, ids.guest1 as string, 'FULLY_AUTHENTICATED');
+      const { token } = await createSession(db, ids.guest1 as string, 'FULLY_AUTHENTICATED');
 
       const response = await bodyRoute(
         request('/api/x', {
@@ -647,11 +654,12 @@ describe('input validation', () => {
             'content-type': 'application/json',
             origin: URL_BASE,
             [XSRF_HEADER_NAME]: csrfTokenForSession(
-              db
-                .select({ id: sessions.id })
-                .from(sessions)
-                .where(eq(sessions.tokenHash, hashSessionToken(token)))
-                .get()?.id ?? '',
+              (
+                await db
+                  .select({ id: sessions.id })
+                  .from(sessions)
+                  .where(eq(sessions.tokenHash, hashSessionToken(token)))
+              )[0]?.id ?? '',
             ),
             cookie: `${sessionCookieName()}=${token}`,
           },
@@ -693,7 +701,7 @@ describe('input validation', () => {
     });
 
     it('hands the handler the parsed query, with defaults applied', async () => {
-      const client = signedIn();
+      const client = await signedIn();
 
       expect(await (await client.get({ GET: queryRoute }, '/api/x?limit=5')).json()).toStrictEqual({
         limit: 5,
@@ -706,7 +714,7 @@ describe('input validation', () => {
     it.each(['?limit=0', '?limit=101', '?limit=abc', '?other=1'])(
       'refuses %s with a 400',
       async (search) => {
-        const response = await signedIn().get({ GET: queryRoute }, `/api/x${search}`);
+        const response = await (await signedIn()).get({ GET: queryRoute }, `/api/x${search}`);
 
         expect(response.status).toBe(400);
         expect(await response.text()).toBe(INVALID);
@@ -731,7 +739,9 @@ describe('input validation', () => {
     it('hands the handler the validated segments', async () => {
       const id = '4a5f3c1e-0b2d-4e8a-9c7b-1d2e3f4a5b6c';
 
-      const response = await signedIn().get({ GET: paramRoute }, `/api/x/${id}`, {
+      const response = await (
+        await signedIn()
+      ).get({ GET: paramRoute }, `/api/x/${id}`, {
         params: { id },
       });
 
@@ -739,7 +749,9 @@ describe('input validation', () => {
     });
 
     it('refuses a malformed segment with a 400', async () => {
-      const response = await signedIn().get({ GET: paramRoute }, '/api/x/not-a-uuid', {
+      const response = await (
+        await signedIn()
+      ).get({ GET: paramRoute }, '/api/x/not-a-uuid', {
         params: { id: 'not-a-uuid' },
       });
 
@@ -747,9 +759,9 @@ describe('input validation', () => {
     });
 
     it('refuses a request that arrives without the segments Next.js should have supplied', async () => {
-      const { token } = createSession(db, ids.guest1 as string, 'FULLY_AUTHENTICATED');
+      const { token } = await createSession(db, ids.guest1 as string, 'FULLY_AUTHENTICATED');
 
-      const response = await paramRoute(request('/api/x', withCookie(token)));
+      const response = await paramRoute(request('/api/x', await withCookie(token)));
 
       expect(response.status).toBe(400);
     });

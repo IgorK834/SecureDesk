@@ -19,7 +19,7 @@ FROM dependencies AS db-tools
 ENV NPM_CONFIG_CACHE=/tmp/npm
 COPY apps/backend/ apps/backend/
 COPY deploy/containers/init-demo-secrets.mjs /app/deploy/containers/
-RUN install -d -m 0700 -o node -g node /data /data/audit /data/alerts /app/apps/backend/.local
+RUN install -d -m 0700 -o node -g node /data /data/audit /data/alerts /app/apps/backend/.local /postgres-secrets /app-secrets /migrator-secrets
 USER 1000:1000
 
 FROM debian:bookworm-slim AS runtime
@@ -38,4 +38,4 @@ USER 1000:1000
 EXPOSE 3000
 HEALTHCHECK --interval=10s --timeout=3s --start-period=10s \
   CMD ["node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
-CMD ["node", "--env-file-if-exists=/data/demo-secrets.env", "apps/backend/server.js"]
+CMD ["node", "--env-file-if-exists=/app-secrets/application.env", "apps/backend/server.js"]

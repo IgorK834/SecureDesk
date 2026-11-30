@@ -4,6 +4,8 @@ images:
   dbTools: ghcr.io/igork834/securedesk-db-tools:v0.2.0
   pullPolicy: IfNotPresent
 existingSecret: securedesk-app
+existingMigratorSecret: securedesk-migrator
+externalPostgresCidr: ''
 appOrigin: https://securedesk.example.invalid
 cookieSecure: true
 storage:
@@ -15,6 +17,6 @@ ingress:
   host: securedesk.example.invalid
   tlsSecret: ''
 postgresql:
-  enabled: false
+  enabled: true
 redis:
   enabled: false

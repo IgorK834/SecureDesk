@@ -2,7 +2,10 @@ import { readFileSync } from 'node:fs';
 import type { Client } from 'pg';
 import { assertPostgresRole } from './postgres-config';
 
-const baseline = new URL('./migrations-postgres/0000_baseline.sql', import.meta.url);
+const migrations = [
+  new URL('./migrations-postgres/0000_baseline.sql', import.meta.url),
+  new URL('./migrations-postgres/0001_login_attempt_sequence.sql', import.meta.url),
+];
 
 export async function inMigrationTransaction<T>(client: Client, run: () => Promise<T>): Promise<T> {
   await client.query('BEGIN');
@@ -27,10 +30,14 @@ export async function migratePostgres(client: Client): Promise<void> {
         applied_at timestamptz NOT NULL DEFAULT now()
       )
     `);
-    const applied = await client.query('SELECT 1 FROM securedesk_migrations WHERE version = 0');
-    if (applied.rowCount) return;
-    // eslint-disable-next-line security/detect-non-literal-fs-filename -- Path is a checked-in SQL file relative to this module.
-    await client.query(readFileSync(baseline, 'utf8'));
-    await client.query('INSERT INTO securedesk_migrations (version) VALUES (0)');
+    for (const [version, migration] of migrations.entries()) {
+      const applied = await client.query('SELECT 1 FROM securedesk_migrations WHERE version = $1', [
+        version,
+      ]);
+      if (applied.rowCount) continue;
+      // eslint-disable-next-line security/detect-non-literal-fs-filename -- Paths come from the checked-in migration list.
+      await client.query(readFileSync(migration, 'utf8'));
+      await client.query('INSERT INTO securedesk_migrations (version) VALUES ($1)', [version]);
+    }
   });
 }

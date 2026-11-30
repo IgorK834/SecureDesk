@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { Client } from 'pg';
 import { readAuditAnchor } from '../src/server/audit/anchor';
 import {
@@ -15,7 +16,6 @@ import {
 import { validateAuditEvent } from '../src/server/audit/events';
 import { inspectAuditRow } from '../src/server/audit/verify';
 import { resolveDbPath } from '../src/server/db/config';
-import { createDb } from '../src/server/db/connection';
 import { inMigrationTransaction, migratePostgres } from '../src/server/db/migrate-postgres';
 import { runMigrations } from '../src/server/db/migrate';
 import { postgresUrl } from '../src/server/db/postgres-config';
@@ -99,7 +99,8 @@ async function copyTable(
     .all(table);
   const { rows: columns } = await target.query<Column>(
     `SELECT column_name AS name, data_type AS type FROM information_schema.columns
-     WHERE table_schema = 'public' AND table_name = $1 ORDER BY ordinal_position`,
+     WHERE table_schema = 'public' AND table_name = $1
+       AND (is_identity = 'NO' OR $1 = 'audit_log') ORDER BY ordinal_position`,
     [table],
   );
   const expected = new Set(sourceColumns.map(({ name }) => name));
@@ -115,7 +116,9 @@ async function copyTable(
   const placeholders = columns.map((_, index) => `$${index + 1}`).join(', ');
   const values = table === 'audit_log' ? 'OVERRIDING SYSTEM VALUE VALUES' : 'VALUES';
   const insert = `INSERT INTO ${tableName} (${fields}) ${values} (${placeholders})`;
-  const select = `SELECT ${fields} FROM ${tableName}${table === 'audit_log' ? ' ORDER BY seq' : ''}`;
+  const order =
+    table === 'audit_log' ? ' ORDER BY seq' : table === 'login_attempts' ? ' ORDER BY rowid' : '';
+  const select = `SELECT ${fields} FROM ${tableName}${order}`;
   let copied = 0;
   for (const row of source.prepare<[], Record<string, Value>>(select).iterate()) {
     try {
@@ -232,7 +235,7 @@ async function main(): Promise<void> {
     } finally {
       source.close();
     }
-    const db = createDb(snapshot);
+    const db = drizzle(new Database(snapshot));
     try {
       runMigrations(db);
       await target.connect();

@@ -6,7 +6,7 @@ import {
   createMigratedDb,
   ensureRole,
   insertUser,
-  sqliteCode,
+  postgresCode,
 } from '../__fixtures__/test-db';
 import type { AppDb } from '../connection';
 import { users } from '.';
@@ -15,55 +15,45 @@ let db: AppDb;
 let adminId: string;
 let otherId: string;
 
-beforeEach(() => {
-  db = createMigratedDb();
-  adminId = insertUser(db, { login: 'ADMIN', roleId: ROLES.ADMINISTRATOR });
-  otherId = insertUser(db, { login: 'employee1' });
-  ensureRole(db, ROLES.MANAGER);
+beforeEach(async () => {
+  db = await createMigratedDb();
+  adminId = await insertUser(db, { login: 'ADMIN', roleId: ROLES.ADMINISTRATOR });
+  otherId = await insertUser(db, { login: 'employee1' });
+  await ensureRole(db, ROLES.MANAGER);
 });
 
-afterEach(() => db.$client.close());
+afterEach(async () => await db.$client.end());
 
-const updateAdmin = (set: Partial<typeof users.$inferInsert>) =>
-  db
+const updateAdmin = async (set: Partial<typeof users.$inferInsert>) =>
+  await db
     .update(users)
     .set(set)
-    .where(sql`${users.id} = ${adminId}`)
-    .run();
+    .where(sql`${users.id} = ${adminId}`);
 
-function expectTriggerRejection(action: () => unknown) {
-  const error = captureError(action);
-  expect(sqliteCode(error)).toBe('SQLITE_CONSTRAINT_TRIGGER');
+async function expectTriggerRejection(action: () => Promise<unknown>) {
+  const error = await captureError(action);
+  expect(postgresCode(error)).toBe('23514');
   expect(JSON.stringify(error, Object.getOwnPropertyNames(error))).toMatch(/ADMIN account cannot/);
 }
 
 describe('the database protects the ADMIN account (defense in depth behind the service layer)', () => {
-  it('rejects deleting ADMIN', () => {
-    expectTriggerRejection(() =>
-      db
-        .delete(users)
-        .where(sql`${users.id} = ${adminId}`)
-        .run(),
+  it('rejects deleting ADMIN', async () => {
+    await expectTriggerRejection(
+      async () => await db.delete(users).where(sql`${users.id} = ${adminId}`),
     );
-    expect(
-      db
-        .select()
-        .from(users)
-        .all()
-        .map((row) => row.id),
-    ).toContain(adminId);
+    expect((await db.select().from(users)).map((row) => row.id)).toContain(adminId);
   });
 
-  it('rejects blocking ADMIN', () => {
-    expectTriggerRejection(() => updateAdmin({ isBlocked: true }));
+  it('rejects blocking ADMIN', async () => {
+    await expectTriggerRejection(async () => await updateAdmin({ isBlocked: true }));
   });
 
-  it('rejects soft-deleting ADMIN', () => {
-    expectTriggerRejection(() => updateAdmin({ deletedAt: new Date() }));
+  it('rejects soft-deleting ADMIN', async () => {
+    await expectTriggerRejection(async () => await updateAdmin({ deletedAt: new Date() }));
   });
 
-  it('rejects changing the role of ADMIN', () => {
-    expectTriggerRejection(() => updateAdmin({ roleId: ROLES.MANAGER }));
+  it('rejects changing the role of ADMIN', async () => {
+    await expectTriggerRejection(async () => await updateAdmin({ roleId: ROLES.MANAGER }));
   });
 
   it.each([
@@ -72,25 +62,26 @@ describe('the database protects the ADMIN account (defense in depth behind the s
       'its normalized login (renaming then deleting would otherwise bypass the delete rule)',
       { loginNormalized: 'renamed' },
     ],
-  ])('rejects renaming ADMIN: %s', (_label, change) => {
-    expectTriggerRejection(() => updateAdmin(change));
+  ])('rejects renaming ADMIN: %s', async (_label, change) => {
+    await expectTriggerRejection(async () => await updateAdmin(change));
   });
 
-  it('leaves ADMIN unchanged after every rejected attempt', () => {
+  it('leaves ADMIN unchanged after every rejected attempt', async () => {
     for (const change of [
       { isBlocked: true },
       { deletedAt: new Date() },
       { roleId: ROLES.MANAGER },
     ]) {
-      captureError(() => updateAdmin(change));
+      await captureError(async () => await updateAdmin(change));
     }
 
     expect(
-      db
-        .select()
-        .from(users)
-        .where(sql`${users.id} = ${adminId}`)
-        .all()[0],
+      (
+        await db
+          .select()
+          .from(users)
+          .where(sql`${users.id} = ${adminId}`)
+      )[0],
     ).toMatchObject({
       login: 'ADMIN',
       roleId: ROLES.ADMINISTRATOR,
@@ -99,8 +90,8 @@ describe('the database protects the ADMIN account (defense in depth behind the s
     });
   });
 
-  it('still lets ADMIN change its own credentials and names (the forced first-login change)', () => {
-    updateAdmin({
+  it('still lets ADMIN change its own credentials and names (the forced first-login change)', async () => {
+    await updateAdmin({
       passwordHash: 'new-hash',
       mustChangePassword: false,
       temporaryPasswordExpiresAt: null,
@@ -109,11 +100,12 @@ describe('the database protects the ADMIN account (defense in depth behind the s
     });
 
     expect(
-      db
-        .select()
-        .from(users)
-        .where(sql`${users.id} = ${adminId}`)
-        .all()[0],
+      (
+        await db
+          .select()
+          .from(users)
+          .where(sql`${users.id} = ${adminId}`)
+      )[0],
     ).toMatchObject({
       passwordHash: 'new-hash',
       mustChangePassword: false,
@@ -121,8 +113,9 @@ describe('the database protects the ADMIN account (defense in depth behind the s
     });
   });
 
-  it('does not restrict any other account', () => {
-    db.update(users)
+  it('does not restrict any other account', async () => {
+    await db
+      .update(users)
       .set({
         isBlocked: true,
         roleId: ROLES.MANAGER,
@@ -130,12 +123,9 @@ describe('the database protects the ADMIN account (defense in depth behind the s
         login: 'renamed',
         loginNormalized: 'renamed',
       })
-      .where(sql`${users.id} = ${otherId}`)
-      .run();
-    db.delete(users)
-      .where(sql`${users.id} = ${otherId}`)
-      .run();
+      .where(sql`${users.id} = ${otherId}`);
+    await db.delete(users).where(sql`${users.id} = ${otherId}`);
 
-    expect(db.select().from(users).all()).toHaveLength(1);
+    expect(await db.select().from(users)).toHaveLength(1);
   });
 });

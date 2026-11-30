@@ -11,7 +11,8 @@ import * as login from '../../apps/backend/src/app/api/auth/login/route';
 import { hashPassword } from '../../apps/backend/src/server/auth/password-hasher';
 import { seedWorld, signInAs } from '../../apps/backend/src/server/db/__fixtures__/seeded-world';
 import { db } from '../../apps/backend/src/server/db/client';
-import { runMigrations } from '../../apps/backend/src/server/db/migrate';
+import { createTestDb } from '../helpers/postgres';
+import { detectAfterAuditCommit } from '../../apps/backend/src/server/detection/engine';
 import {
   auditLog,
   securityEvents,
@@ -32,10 +33,12 @@ let folder: string;
 let ids: Record<string, string>;
 const globals = globalThis as typeof globalThis & { __securedeskDb?: unknown };
 
+const pendingDetection: Promise<void>[] = [];
+
 beforeAll(async () => {
   hash = await hashPassword(password);
 });
-beforeEach(() => {
+beforeEach(async () => {
   folder = mkdtempSync(join(tmpdir(), 'securedesk-detection-routes-'));
   vi.stubEnv('TEST_DATABASE_PATH', join(folder, 'routes.sqlite'));
   vi.stubEnv('ALERT_FILE_PATH', '');
@@ -46,14 +49,16 @@ beforeEach(() => {
   vi.stubEnv('TRUSTED_PROXY_HOPS', '1');
   clock.set('2030-01-01T00:00:00.000Z');
   clock.install();
-  runMigrations(db);
-  ids = seedWorld(db);
-  db.update(users).set({ passwordHash: hash }).where(eq(users.id, ids.employee1!)).run();
+  globals.__securedeskDb = await createTestDb(join(folder, 'routes'), (db, entries) => {
+    pendingDetection.push(detectAfterAuditCommit(db, entries));
+  });
+  ids = await seedWorld(db);
+  await db.update(users).set({ passwordHash: hash }).where(eq(users.id, ids.employee1!));
   vi.spyOn(console, 'info').mockImplementation(() => undefined);
 });
 afterEach(async () => {
   await settled();
-  db.$client.close();
+  await db.$client.end();
   delete globals.__securedeskDb;
   clearAlertDispatchers();
   clock.uninstall();
@@ -64,10 +69,11 @@ afterEach(async () => {
 
 async function settled() {
   await setImmediate();
+  await Promise.all(pendingDetection.splice(0));
   await flushPendingAlerts();
 }
-function signIn(entered = 'Wrong fixture password!37') {
-  const issued = issueInternalChallenge(
+async function signIn(entered = 'Wrong fixture password!37') {
+  const issued = await issueInternalChallenge(
     db,
     { purpose: 'login', ipKey: ip, now: clock.now() },
     process.env,
@@ -86,16 +92,15 @@ function signIn(entered = 'Wrong fixture password!37') {
 }
 
 it('SEC-89 three wrong credentials and two lock refusals raise rule one via the real login route', async () => {
-  db.insert(securitySettings).values({ id: 1, maxFailedLoginAttempts: 3 }).run();
+  await db.insert(securitySettings).values({ id: 1, maxFailedLoginAttempts: 3 });
   const statuses = [];
   for (let i = 0; i < 5; i++) statuses.push((await signIn()).status);
   expect(statuses).toEqual([401, 401, 429, 429, 429]);
   await settled();
-  const failures = db
+  const failures = await db
     .select()
     .from(auditLog)
-    .where(eq(auditLog.action, 'AUTH_LOGIN_FAILURE'))
-    .all();
+    .where(eq(auditLog.action, 'AUTH_LOGIN_FAILURE'));
   expect(failures.map(({ details }) => JSON.parse(details).reason)).toEqual([
     'BAD_CREDENTIALS',
     'BAD_CREDENTIALS',
@@ -103,15 +108,14 @@ it('SEC-89 three wrong credentials and two lock refusals raise rule one via the 
     'ACCOUNT_LOCKED',
     'ACCOUNT_LOCKED',
   ]);
-  const alerts = db
+  const alerts = await db
     .select()
     .from(securityEvents)
-    .where(eq(securityEvents.type, 'DETECTION_ALERT'))
-    .all();
+    .where(eq(securityEvents.type, 'DETECTION_ALERT'));
   expect(alerts).toHaveLength(1);
   expect(alerts[0]).toMatchObject({ alertStatus: 'SENT', severity: 'WARNING' });
 
-  const admin = createApiClient().signIn(signInAs(db, ids.ADMIN!));
+  const admin = createApiClient().signIn(await signInAs(db, ids.ADMIN!));
   const response = await admin.get(rules, '/api/admin/detection-rules');
   expect(response.status).toBe(200);
   expect(await response.json()).toMatchObject({
@@ -150,14 +154,13 @@ it('SEC-92 a failed file dispatch leaves the login response and the critical eve
     expect(response.status).toBe(200);
     expect(response.headers.getSetCookie()).toHaveLength(2);
     await settled();
-    const [event] = db
+    const [event] = await db
       .select()
       .from(securityEvents)
-      .where(eq(securityEvents.type, 'DETECTION_ALERT'))
-      .all();
+      .where(eq(securityEvents.type, 'DETECTION_ALERT'));
     expect(event).toMatchObject({ severity: 'CRITICAL', alertStatus: 'FAILED' });
     expect(
-      db.select().from(auditLog).where(eq(auditLog.action, 'ALERT_RAISED')).all(),
+      await db.select().from(auditLog).where(eq(auditLog.action, 'ALERT_RAISED')),
     ).toHaveLength(1);
   } finally {
     chmodSync(blocked, 0o700);

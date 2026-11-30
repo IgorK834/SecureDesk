@@ -1,9 +1,44 @@
 import Database from 'better-sqlite3';
+import { Client } from 'pg';
 
 export interface ScenarioStore {
-  reset(): void;
-  eventTypes(): string[];
-  close(): void;
+  reset(): void | Promise<void>;
+  eventTypes(): string[] | Promise<string[]>;
+  close(): void | Promise<void>;
+}
+
+export async function openPostgresFixture(): Promise<ScenarioStore> {
+  const address = new URL(process.env.DATABASE_MIGRATOR_URL ?? '');
+  if (
+    process.env.DATABASE_TEST_TEMPLATE !== 'securedesk_template' ||
+    address.protocol !== 'postgresql:' ||
+    address.hostname !== '127.0.0.1' ||
+    address.username !== 'securedesk_migrator' ||
+    address.pathname !== '/securedesk_test_default'
+  ) {
+    throw new Error('A disposable PostgreSQL browser fixture is required.');
+  }
+  const client = new Client({ connectionString: address.href });
+  await client.connect();
+  return {
+    async reset() {
+      await client.query(`
+        DELETE FROM captcha_challenges;
+        DELETE FROM login_attempts;
+        DELETE FROM security_events;
+        UPDATE honeytokens SET last_triggered_at = NULL, trigger_count = 0;
+      `);
+    },
+    async eventTypes() {
+      const { rows } = await client.query<{ type: string }>(
+        'SELECT type FROM security_events ORDER BY occurred_at, id',
+      );
+      return rows.map(({ type }) => type);
+    },
+    async close() {
+      await client.end();
+    },
+  };
 }
 
 export class SqliteScenarioStore implements ScenarioStore {

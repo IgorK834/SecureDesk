@@ -12,7 +12,7 @@ async function main(): Promise<void> {
 
   const { db } = await import('../src/server/db/client');
   const loginNormalized = normalizeLogin(submitted);
-  const administrator = db
+  const [administrator] = await db
     .select({ login: users.login })
     .from(users)
     .where(
@@ -21,13 +21,12 @@ async function main(): Promise<void> {
         eq(users.roleId, ROLES.ADMINISTRATOR),
         isNull(users.deletedAt),
       ),
-    )
-    .get();
+    );
   if (!administrator) throw new Error('active administrator account not found');
 
-  clearAccount(db, loginNormalized, clock.now());
+  await clearAccount(db, loginNormalized, clock.now());
   console.log(`admin:unlock OK - cleared the login-attempt lock for ${administrator.login}`);
-  db.$client.close();
+  await db.$client.end();
 }
 
 void main().catch((error: unknown) => {

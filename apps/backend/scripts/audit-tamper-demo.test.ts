@@ -1,12 +1,20 @@
 import { spawnSync } from 'node:child_process';
-import { linkSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { auditAnchorPath } from '../src/server/audit/anchor';
-import { appendAuditEntry } from '../src/server/audit/append';
-import { createDb, type AppDb } from '../src/server/db/connection';
-import { runMigrations } from '../src/server/db/migrate';
+import { canonicalize, computeEntryHash, GENESIS_HASH } from '../src/server/audit/chain';
+import { openLegacySqliteConnection, runMigrations } from '../src/server/db/migrate';
 import { runAuditTamperDemo } from './audit-tamper-demo/demo';
 
 const root = path.resolve(import.meta.dirname, '../../..');
@@ -29,7 +37,7 @@ const verificationOutput = [
 
 let directory: string;
 let env: NodeJS.ProcessEnv;
-let db: AppDb;
+let db: ReturnType<typeof drizzle>;
 beforeEach(() => {
   directory = mkdtempSync(path.join(tmpdir(), 'securedesk-e2e-fixture-'));
   env = {
@@ -40,14 +48,37 @@ beforeEach(() => {
     E2E_DATABASE_PATH: path.join(directory, 'e2e.sqlite'),
     AUDIT_ANCHOR_PATH: '',
   };
-  db = createDb(env.E2E_DATABASE_PATH!);
+  db = drizzle(openLegacySqliteConnection(env.E2E_DATABASE_PATH!));
   runMigrations(db);
-  appendAuditEntry(db, {
+  const entry = {
+    seq: 1,
+    id: 'legacy-fixture',
+    occurredAt: '2026-11-26T09:00:00.000Z',
+    actorType: 'SYSTEM' as const,
+    actorUserId: null,
+    actorLogin: null,
+    subjectLogin: null,
+    subjectRef: null,
+    ip: null,
     action: 'AUTH_LOGIN_FAILURE',
-    actorType: 'SYSTEM',
-    outcome: 'FAILURE',
-    details: { reason: 'BAD_CREDENTIALS' },
+    description: 'Sign-in refused.',
+    outcome: 'FAILURE' as const,
+    details: '{"reason":"BAD_CREDENTIALS"}',
     requestId: 'source-private-request',
+  };
+  const hash = computeEntryHash(GENESIS_HASH, canonicalize(entry));
+  db.$client
+    .prepare(
+      `
+    INSERT INTO audit_log (seq,id,occurred_at,actor_type,action,description,outcome,details,request_id,prev_hash,entry_hash)
+    VALUES (1,@id,@occurredAt,@actorType,@action,@description,@outcome,@details,@requestId,@genesis,@hash)
+  `,
+    )
+    .run({ ...entry, genesis: GENESIS_HASH, hash });
+  const anchor = auditAnchorPath(env.E2E_DATABASE_PATH!)!;
+  mkdirSync(path.dirname(anchor), { recursive: true, mode: 0o700 });
+  writeFileSync(anchor, JSON.stringify({ seq: 1, hash, writtenAt: entry.occurredAt }), {
+    mode: 0o600,
   });
 });
 

@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
 import type { BotSimReport } from '../../scripts/bot-sim/types';
-import { E2E_DATABASE_PATH, MODULE_2_EVIDENCE_DIR } from './helpers';
+import { MODULE_2_EVIDENCE_DIR } from './helpers';
 
 const reportPath = path.resolve('output/bot-sim-report.json');
 
@@ -17,8 +17,6 @@ function runBotSim(): BotSimReport {
       'http://127.0.0.1:3000',
       '--origin',
       'http://localhost:4200',
-      '--database',
-      E2E_DATABASE_PATH,
     ],
     { cwd: path.resolve('.'), stdio: 'pipe' },
   );

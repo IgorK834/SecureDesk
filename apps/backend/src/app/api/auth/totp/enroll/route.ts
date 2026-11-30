@@ -11,5 +11,5 @@ export const POST = defineRoute({
   name: 'auth.totp.enroll',
   auth: { stages: ['FULLY_AUTHENTICATED'] },
   body: z.object({}).strict(),
-  handler: ({ session }) => noStoreJson(beginTotpEnrollment(db, session.session)),
+  handler: async ({ session }) => noStoreJson(await beginTotpEnrollment(db, session.session)),
 });

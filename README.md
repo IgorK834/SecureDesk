@@ -78,7 +78,7 @@ flowchart LR
   B[Browser] -->|"same origin, /api"| A["Angular SPA :4200"]
   A -->|dev proxy| N["Next.js API :3000"]
   N --> S["auth, permissions, security,<br/>tickets, audit, detection"]
-  S --> D[("SQLite + Drizzle")]
+  S --> D[("PostgreSQL + Drizzle")]
   S -.->|optional| X["Turnstile, Canarytokens, Loki"]
 ```
 
@@ -106,11 +106,12 @@ flowchart TD
 
 ## Quick start
 
-Needs Node.js 24 and `openssl`. [docs/running.md](docs/running.md) has every step in detail,
-including how to generate the secrets and read the seeded passwords.
+Needs Node.js 24, Docker and `openssl`. Follow the [local setup](docs/running.md) to configure
+the application secrets and [PostgreSQL credentials](docs/migration-sqlite-to-postgres.md#prepare-the-target).
 
 ```bash
 npm ci && cp .env.example .env     # then replace the placeholder secrets (docs/running.md)
+npm run db:up                      # start local PostgreSQL
 npm run db:migrate && npm run db:seed
 npm run dev                        # app on http://localhost:4200, API on :3000
 ```
@@ -126,7 +127,7 @@ npm test                  # unit and integration tests, 80% coverage gate, SEC t
 npm run test:e2e          # Playwright, isolated database (npx playwright install chromium once)
 ```
 
-Stack: Angular (standalone components), Next.js API routes, SQLite with Drizzle migrations, strict
+Stack: Angular (standalone components), Next.js API routes, PostgreSQL with Drizzle, strict
 TypeScript, npm workspaces, ESLint, Prettier, Vitest and Playwright. Contributing:
 [CONTRIBUTING.md](CONTRIBUTING.md).
 
@@ -144,7 +145,7 @@ TypeScript, npm workspaces, ESLint, Prettier, Vitest and Playwright. Contributin
 ## Status and limitations
 
 SecureDesk is a learning project and is **not certified or intended for production use**. Its
-documented limits: a single-process SQLite deployment, a process-local rate limiter and CAPTCHA
+documented limits include a process-local rate limiter and CAPTCHA
 circuit breaker, and a local image CAPTCHA that is weak against OCR
 ([threat model](docs/threat-model.md#scope-and-residual-risk)). Two hosted Canarytokens
 notification screenshots need the manual procedure in [docs/canarytokens.md](docs/canarytokens.md).

@@ -1,11 +1,10 @@
-import { execFileSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { Browser, Page } from '@playwright/test';
 import { expect } from '@playwright/test';
-import { createDb } from '../../apps/backend/src/server/db/connection';
-import { E2E_DATABASE_PATH } from './helpers';
+
+import { e2eDatabaseUrl, withE2eDatabase } from './database';
 
 export function disposableDatabase(): string {
   const directory = process.env.SECUREDESK_E2E_DIR;
@@ -20,21 +19,20 @@ export function disposableDatabase(): string {
       'The evidence database must be in a disposable directory under the system temp path.',
     );
   }
-  const filename = realpathSync(E2E_DATABASE_PATH);
-  if (filename !== path.join(physical, 'securedesk.e2e.sqlite')) {
-    throw new Error('The evidence database must be the fixture created by browser setup.');
-  }
-  return filename;
+  return e2eDatabaseUrl('DATABASE_MIGRATOR_URL');
 }
 
-export function auditTableFragment(): string {
-  return execFileSync('sh', ['scripts/show-audit-table.sh', disposableDatabase()], {
-    encoding: 'utf8',
-  })
-    .trimEnd()
-    .split('\n')
-    .slice(0, 7)
-    .join('\n');
+export async function auditTableFragment(): Promise<string> {
+  disposableDatabase();
+  return withE2eDatabase(async (client) => {
+    const { rows } = await client.query(
+      'SELECT seq, action, outcome, left(entry_hash, 12) AS hash FROM audit_log ORDER BY seq DESC LIMIT 6',
+    );
+    return [
+      'Seq  Action  Outcome  Entry hash prefix',
+      ...rows.map((row) => Object.values(row).join('  ')),
+    ].join('\n');
+  });
 }
 
 export async function captureText(browser: Browser, title: string, content: string, file: string) {
@@ -80,39 +78,39 @@ export async function captureAuditRows(page: Page, file: string) {
 export async function withChangedFixtureRow(
   run: (row: { seq: number; id: string }) => Promise<void>,
 ): Promise<void> {
-  const db = createDb(disposableDatabase());
-  try {
-    const row = db.$client
-      .prepare(
-        "SELECT seq, id, description FROM audit_log WHERE action = 'AUTH_LOGIN_SUCCESS' ORDER BY seq DESC LIMIT 1",
-      )
-      .get() as { seq: number; id: string; description: string };
-    const trigger = db.$client
-      .prepare("SELECT sql FROM sqlite_master WHERE name = 'audit_log_no_update'")
-      .pluck()
-      .get() as string;
-    const update = db.$client.prepare('UPDATE audit_log SET description = ? WHERE seq = ?');
-    const setDescription = db.$client.transaction((value: string) => {
-      db.$client.exec('DROP TRIGGER audit_log_no_update');
-      update.run(value, row.seq);
-      db.$client.exec(trigger);
-    });
-    setDescription('Changed browser fixture');
+  disposableDatabase();
+  await withE2eDatabase(async (client) => {
+    const {
+      rows: [row],
+    } = await client.query<{ seq: number; id: string; description: string }>(
+      "SELECT seq::integer, id, description FROM audit_log WHERE action = 'AUTH_LOGIN_SUCCESS' ORDER BY seq DESC LIMIT 1",
+    );
+    if (!row) throw new Error('Missing browser sign-in fixture.');
+    const trigger = 'ALTER TABLE audit_log';
+    async function setDescription(value: string) {
+      await client.query('BEGIN');
+      try {
+        await client.query(trigger + ' DISABLE TRIGGER audit_log_no_update_or_delete');
+        await client.query('UPDATE audit_log SET description = $1 WHERE seq = $2', [
+          value,
+          row.seq,
+        ]);
+        await client.query(trigger + ' ENABLE TRIGGER audit_log_no_update_or_delete');
+        await client.query('COMMIT');
+      } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+      }
+    }
+    await setDescription('Changed browser fixture');
     try {
       await run(row);
     } finally {
-      setDescription(row.description);
-      expect(
-        db.$client.prepare('SELECT description FROM audit_log WHERE seq = ?').pluck().get(row.seq),
-      ).toBe(row.description);
-      expect(
-        db.$client
-          .prepare("SELECT sql FROM sqlite_master WHERE name = 'audit_log_no_update'")
-          .pluck()
-          .get(),
-      ).toBe(trigger);
+      await setDescription(row.description);
+      const result = await client.query('SELECT description FROM audit_log WHERE seq = $1', [
+        row.seq,
+      ]);
+      expect(result.rows[0]?.description).toBe(row.description);
     }
-  } finally {
-    db.$client.close();
-  }
+  });
 }

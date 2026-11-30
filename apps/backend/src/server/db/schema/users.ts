@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { integer, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
+import { boolean, integer, pgTable, text, timestamp, uniqueIndex, uuid } from 'drizzle-orm/pg-core';
 import { clock } from '../../time/clock';
 import { roles } from './roles';
 
@@ -12,12 +12,12 @@ import { roles } from './roles';
  * Uniqueness of the login is enforced on `login_normalized`, which callers fill with
  * normalizeLogin(login); `login` keeps the spelling the user was created with.
  *
- * Timestamps are UTC epoch milliseconds.
+ * Timestamps are timezone-aware.
  */
-export const users = sqliteTable(
+export const users = pgTable(
   'users',
   {
-    id: text('id')
+    id: uuid('id')
       .primaryKey()
       .$defaultFn(() => randomUUID()),
     login: text('login').notNull(),
@@ -28,18 +28,21 @@ export const users = sqliteTable(
       .notNull()
       .references(() => roles.id),
     passwordHash: text('password_hash').notNull(),
-    mustChangePassword: integer('must_change_password', { mode: 'boolean' }).notNull(),
-    temporaryPasswordExpiresAt: integer('temporary_password_expires_at', { mode: 'timestamp_ms' }),
-    passwordChangedAt: integer('password_changed_at', { mode: 'timestamp_ms' }),
+    mustChangePassword: boolean('must_change_password').notNull(),
+    temporaryPasswordExpiresAt: timestamp('temporary_password_expires_at', {
+      withTimezone: true,
+      mode: 'date',
+    }),
+    passwordChangedAt: timestamp('password_changed_at', { withTimezone: true, mode: 'date' }),
     totpSecretEncrypted: text('totp_secret_encrypted'),
-    totpEnabledAt: integer('totp_enabled_at', { mode: 'timestamp_ms' }),
+    totpEnabledAt: timestamp('totp_enabled_at', { withTimezone: true, mode: 'date' }),
     totpLastUsedStep: integer('totp_last_used_step'),
-    isBlocked: integer('is_blocked', { mode: 'boolean' }).notNull().default(false),
-    deletedAt: integer('deleted_at', { mode: 'timestamp_ms' }),
-    createdAt: integer('created_at', { mode: 'timestamp_ms' })
+    isBlocked: boolean('is_blocked').notNull().default(false),
+    deletedAt: timestamp('deleted_at', { withTimezone: true, mode: 'date' }),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' })
       .notNull()
       .$defaultFn(() => clock.now()),
-    updatedAt: integer('updated_at', { mode: 'timestamp_ms' })
+    updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' })
       .notNull()
       .$defaultFn(() => clock.now())
       .$onUpdateFn(() => clock.now()),

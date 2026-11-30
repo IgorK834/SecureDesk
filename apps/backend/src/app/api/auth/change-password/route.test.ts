@@ -68,10 +68,10 @@ beforeAll(async () => {
 
 setUpSharedTestDb();
 
-beforeEach(() => {
+beforeEach(async () => {
   fakeClock.set(T0);
   fakeClock.install();
-  userId = insertUser(db, {
+  userId = await insertUser(db, {
     login: 'employee1',
     firstName: 'Jan',
     lastName: 'Kowalski',
@@ -88,18 +88,24 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-const open = (stage: AuthStage = 'FULLY_AUTHENTICATED') => createSession(db, userId, stage);
+const open = async (stage: AuthStage = 'FULLY_AUTHENTICATED') =>
+  await createSession(db, userId, stage);
 const cookieHeader = (token: string) => `${sessionCookieName()}=${token}`;
-const csrfFor = (token: string) => {
-  const session = db
-    .select()
-    .from(sessions)
-    .where(eq(sessions.tokenHash, hashSessionToken(token)))
-    .get();
+const csrfFor = async (token: string) => {
+  const session = (
+    await db
+      .select()
+      .from(sessions)
+      .where(eq(sessions.tokenHash, hashSessionToken(token)))
+  )[0];
   return session ? csrfTokenForSession(session.id) : undefined;
 };
 
-function change(token: string | undefined, body: unknown, headers: Record<string, string> = {}) {
+async function change(
+  token: string | undefined,
+  body: unknown,
+  headers: Record<string, string> = {},
+) {
   return POST(
     new NextRequest('http://localhost:3000/api/auth/change-password', {
       method: 'POST',
@@ -107,9 +113,9 @@ function change(token: string | undefined, body: unknown, headers: Record<string
         'content-type': 'application/json',
         origin: 'http://localhost:3000',
         ...(token === undefined ? {} : { cookie: cookieHeader(token) }),
-        ...(token === undefined || csrfFor(token) === undefined
+        ...(token === undefined || (await csrfFor(token)) === undefined
           ? {}
-          : { 'x-xsrf-token': csrfFor(token) as string }),
+          : { 'x-xsrf-token': (await csrfFor(token)) as string }),
         ...headers,
       },
       body: typeof body === 'string' ? body : JSON.stringify(body),
@@ -148,33 +154,33 @@ function cookieValue(response: Response): string {
 }
 
 /** Everything that holds a credential, whole rows: "unchanged" means byte-identical. */
-const credentials = () => ({
-  users: db.select().from(users).all(),
-  history: db.select().from(passwordHistory).all(),
+const credentials = async () => ({
+  users: await db.select().from(users),
+  history: await db.select().from(passwordHistory),
 });
 
-const historyRows = () =>
-  db.select().from(passwordHistory).where(eq(passwordHistory.userId, userId)).all();
-const userRow = () => db.select().from(users).where(eq(users.id, userId)).get();
+const historyRows = async () =>
+  await db.select().from(passwordHistory).where(eq(passwordHistory.userId, userId));
+const userRow = async () => (await db.select().from(users).where(eq(users.id, userId)))[0];
 
 describe('POST /api/auth/change-password: success', () => {
   it('keeps the original credential and session when the audit insert fails', async () => {
-    const { token } = open();
-    const original = credentials();
-    const originalSessions = db.select().from(sessions).all();
-    rejectAuditInserts(db);
+    const { token } = await open();
+    const original = await credentials();
+    const originalSessions = await db.select().from(sessions);
+    await rejectAuditInserts(db);
 
     const response = await change(token, valid());
 
     expect(response.status).toBe(500);
     expect(await response.json()).toMatchObject({ error: { code: 'AUDIT_UNAVAILABLE' } });
     expect(response.headers.getSetCookie()).toEqual([]);
-    expect(credentials()).toEqual(original);
-    expect(db.select().from(sessions).all()).toEqual(originalSessions);
+    expect(await credentials()).toEqual(original);
+    expect(await db.select().from(sessions)).toEqual(originalSessions);
   });
 
   it('answers 200 with the profile and the stage, sets a fresh cookie and leaks neither hash nor token', async () => {
-    const { token } = open();
+    const { token } = await open();
     fakeClock.advance(MINUTE_MS);
 
     const response = await change(token, valid());
@@ -208,32 +214,32 @@ describe('POST /api/auth/change-password: success', () => {
   });
 
   it('stores the new password only as an Argon2id hash and retires the old one', async () => {
-    const { token } = open();
+    const { token } = await open();
     fakeClock.advance(MINUTE_MS);
 
     await change(token, valid());
 
-    const row = userRow();
+    const row = await userRow();
     expect(row?.passwordHash).toMatch(/^\$argon2id\$/);
     expect(row?.passwordHash).not.toContain(NEW_PASSWORD);
     expect(await verifyPassword(row?.passwordHash ?? '', NEW_PASSWORD)).toBe(true);
     expect(await verifyPassword(row?.passwordHash ?? '', CURRENT)).toBe(false);
     expect(row?.passwordChangedAt).toStrictEqual(new Date(T0.getTime() + MINUTE_MS));
     expect(row?.mustChangePassword).toBe(false);
-    expect(historyRows().map((r) => r.passwordHash)).toStrictEqual([currentHash]);
-    expect(JSON.stringify(credentials())).not.toContain(NEW_PASSWORD);
+    expect((await historyRows()).map((r) => r.passwordHash)).toStrictEqual([currentHash]);
+    expect(JSON.stringify(await credentials())).not.toContain(NEW_PASSWORD);
   });
 
   it('lets the user sign in with the new password and no longer with the old one', async () => {
-    await change(open().token, valid());
+    await change((await open()).token, valid());
 
     expect((await logIn(NEW_PASSWORD)).status).toBe(200);
     expect((await logIn(CURRENT)).status).toBe(401);
   });
 
   it('revokes every older session of the user: the old cookie answers 401, the new one works', async () => {
-    const used = open();
-    const otherDevice = open();
+    const used = await open();
+    const otherDevice = await open();
 
     const response = await change(used.token, valid());
 
@@ -241,7 +247,7 @@ describe('POST /api/auth/change-password: success', () => {
       const refused = await whoAmI(old.token);
       expect(refused.status).toBe(401);
       expect(await refused.text()).toBe(NOT_SIGNED_IN);
-      expect(resolveSession(db, old.token)).toBeNull();
+      expect(await resolveSession(db, old.token)).toBeNull();
     }
     const fresh = await whoAmI(cookieValue(response));
     expect(fresh.status).toBe(200);
@@ -249,18 +255,18 @@ describe('POST /api/auth/change-password: success', () => {
   });
 
   it("does not touch another user's sessions", async () => {
-    const colleague = insertUser(db, { login: 'employee2' });
-    const colleagueSession = createSession(db, colleague, 'FULLY_AUTHENTICATED');
+    const colleague = await insertUser(db, { login: 'employee2' });
+    const colleagueSession = await createSession(db, colleague, 'FULLY_AUTHENTICATED');
 
-    await change(open().token, valid());
+    await change((await open()).token, valid());
 
-    expect(resolveSession(db, colleagueSession.token)).not.toBeNull();
+    expect(await resolveSession(db, colleagueSession.token)).not.toBeNull();
   });
 });
 
 describe('POST /api/auth/change-password: an expired password (PASSWORD_EXPIRED)', () => {
   it('turns the restricted session into a fully authenticated one', async () => {
-    const { token } = open('PASSWORD_EXPIRED');
+    const { token } = await open('PASSWORD_EXPIRED');
 
     const response = await change(token, valid());
 
@@ -268,26 +274,26 @@ describe('POST /api/auth/change-password: an expired password (PASSWORD_EXPIRED)
     expect(await response.json()).toMatchObject({ authStage: 'FULLY_AUTHENTICATED' });
     const fresh = await whoAmI(cookieValue(response));
     expect(await fresh.json()).toMatchObject({ authStage: 'FULLY_AUTHENTICATED' });
-    expect(resolveSession(db, token)).toBeNull();
+    expect(await resolveSession(db, token)).toBeNull();
   });
 
   it('still requires the current password in that stage', async () => {
-    const { token } = open('PASSWORD_EXPIRED');
-    const before = credentials();
+    const { token } = await open('PASSWORD_EXPIRED');
+    const before = await credentials();
 
     const response = await change(token, valid({ currentPassword: 'not the password' }));
 
     expect(response.status).toBe(400);
-    expect(credentials()).toStrictEqual(before);
-    expect(resolveSession(db, token)?.session.authStage).toBe('PASSWORD_EXPIRED');
+    expect(await credentials()).toStrictEqual(before);
+    expect((await resolveSession(db, token))?.session.authStage).toBe('PASSWORD_EXPIRED');
   });
 
   it('ends the expiry for real: after the change the next login is no longer PASSWORD_EXPIRED', async () => {
-    db.insert(securitySettings).values({ id: 1, passwordMaxAgeDays: 90 }).run();
-    db.update(users)
+    await db.insert(securitySettings).values({ id: 1, passwordMaxAgeDays: 90 });
+    await db
+      .update(users)
       .set({ passwordChangedAt: new Date(T0.getTime() - 91 * DAY_MS) })
-      .where(eq(users.id, userId))
-      .run();
+      .where(eq(users.id, userId));
     const expired = await logIn(CURRENT);
     expect(await expired.json()).toMatchObject({ authStage: 'PASSWORD_EXPIRED' });
 
@@ -304,19 +310,19 @@ describe('POST /api/auth/change-password: who may call it', () => {
     ['a malformed token', 'not-a-token'],
     ['a token that was never issued', 'A'.repeat(43)],
   ])('answers 401 AUTH_REQUIRED for %s and changes nothing', async (_, token) => {
-    const before = credentials();
+    const before = await credentials();
 
     const response = await change(token, valid());
 
     expect(response.status).toBe(401);
     expect(await response.text()).toBe(NOT_SIGNED_IN);
     expect(response.headers.getSetCookie()).toHaveLength(0);
-    expect(credentials()).toStrictEqual(before);
+    expect(await credentials()).toStrictEqual(before);
   });
 
   it('answers 403 AUTH_PASSWORD_CHANGE_REQUIRED to a session that still has to make the initial change', async () => {
-    const { token } = open('INITIAL_PASSWORD_CHANGE');
-    const before = credentials();
+    const { token } = await open('INITIAL_PASSWORD_CHANGE');
+    const before = await credentials();
 
     const response = await change(token, valid());
 
@@ -324,8 +330,8 @@ describe('POST /api/auth/change-password: who may call it', () => {
     expect(await response.json()).toStrictEqual({
       error: { code: 'AUTH_PASSWORD_CHANGE_REQUIRED', message: 'Wymagana zmiana hasła' },
     });
-    expect(credentials()).toStrictEqual(before);
-    expect(resolveSession(db, token)).not.toBeNull();
+    expect(await credentials()).toStrictEqual(before);
+    expect(await resolveSession(db, token)).not.toBeNull();
   });
 
   it('checks the session before it looks at the body, so an anonymous caller learns nothing about validation', async () => {
@@ -337,8 +343,8 @@ describe('POST /api/auth/change-password: who may call it', () => {
 
 describe('POST /api/auth/change-password: the current password (SEC-13)', () => {
   it('rejects a wrong one with 400 CURRENT_PASSWORD_INCORRECT and leaves every credential byte-identical', async () => {
-    const { token } = open();
-    const before = credentials();
+    const { token } = await open();
+    const before = await credentials();
 
     const response = await change(token, valid({ currentPassword: 'not the password' }));
 
@@ -347,22 +353,22 @@ describe('POST /api/auth/change-password: the current password (SEC-13)', () => 
       error: { code: 'CURRENT_PASSWORD_INCORRECT', message: 'Obecne hasło jest niepoprawne' },
     });
     expect(response.headers.getSetCookie()).toHaveLength(0);
-    expect(credentials()).toStrictEqual(before);
-    expect(db.select().from(passwordHistory).all()).toHaveLength(0);
+    expect(await credentials()).toStrictEqual(before);
+    expect(await db.select().from(passwordHistory)).toHaveLength(0);
   });
 
   it('keeps the session alive after a wrong current password: nothing was revoked', async () => {
-    const { token } = open();
+    const { token } = await open();
 
     await change(token, valid({ currentPassword: 'not the password' }));
 
-    expect(resolveSession(db, token)).not.toBeNull();
+    expect(await resolveSession(db, token)).not.toBeNull();
     expect(hashPassword).not.toHaveBeenCalled();
   });
 
   it('reports the wrong current password even when the new password is also bad, so nothing else is revealed first', async () => {
     const response = await change(
-      open().token,
+      (await open()).token,
       valid({ currentPassword: 'not the password', newPassword: 'x', confirmNewPassword: 'y' }),
     );
 
@@ -370,7 +376,7 @@ describe('POST /api/auth/change-password: the current password (SEC-13)', () => 
   });
 
   it('SEC-60: the fifth wrong current password revokes sessions and refuses even a correct password for 15 minutes', async () => {
-    const stolen = open();
+    const stolen = await open();
     const responses: Response[] = [];
     for (let attempt = 0; attempt < 5; attempt++) {
       responses.push(await change(stolen.token, valid({ currentPassword: 'not the password' })));
@@ -401,24 +407,21 @@ describe('POST /api/auth/change-password: the current password (SEC-13)', () => 
     expect((await correctDuringLock.json()).error.code).toBe('AUTH_PASSWORD_CHANGE_LOCKED');
 
     expect(
-      db
-        .select()
-        .from(loginAttempts)
-        .all()
-        .filter((attempt) => attempt.kind === 'PASSWORD_CHANGE' && attempt.outcome === 'FAILED'),
+      (await db.select().from(loginAttempts)).filter(
+        (attempt) => attempt.kind === 'PASSWORD_CHANGE' && attempt.outcome === 'FAILED',
+      ),
     ).toHaveLength(5);
     expect(
-      db
-        .select()
-        .from(loginAttempts)
-        .all()
-        .filter((attempt) => attempt.kind === 'CREDENTIAL' && attempt.outcome === 'FAILED'),
+      (await db.select().from(loginAttempts)).filter(
+        (attempt) => attempt.kind === 'CREDENTIAL' && attempt.outcome === 'FAILED',
+      ),
     ).toHaveLength(0);
-    const event = db
-      .select()
-      .from(securityEvents)
-      .where(eq(securityEvents.type, 'CHANGE_PASSWORD_BRUTE_FORCE'))
-      .get();
+    const event = (
+      await db
+        .select()
+        .from(securityEvents)
+        .where(eq(securityEvents.type, 'CHANGE_PASSWORD_BRUTE_FORCE'))
+    )[0];
     expect(event).toMatchObject({ userId });
     expect(JSON.parse(event?.details ?? '{}')).toStrictEqual({ failures: 5 });
   });
@@ -426,12 +429,12 @@ describe('POST /api/auth/change-password: the current password (SEC-13)', () => 
 
 describe('POST /api/auth/change-password: server-side policy, whatever the client checked', () => {
   async function violationsFor(newPassword: string) {
-    const before = credentials();
+    const before = await credentials();
     const response = await change(
-      open().token,
+      (await open()).token,
       valid({ newPassword, confirmNewPassword: newPassword }),
     );
-    expect(credentials()).toStrictEqual(before);
+    expect(await credentials()).toStrictEqual(before);
     return { response, body: await response.json() };
   }
 
@@ -458,7 +461,7 @@ describe('POST /api/auth/change-password: server-side policy, whatever the clien
   );
 
   it('rejects the account holder’s own first name in any case when the administrator turned the rule on (SEC-11)', async () => {
-    db.insert(securitySettings).values({ id: 1, rejectPersonalDataInPassword: true }).run();
+    await db.insert(securitySettings).values({ id: 1, rejectPersonalDataInPassword: true });
 
     const { response, body } = await violationsFor('MyJANpassphrase 2026');
 
@@ -470,7 +473,7 @@ describe('POST /api/auth/change-password: server-side policy, whatever the clien
 
   it('does not apply that rule while it is off (SEC-12)', async () => {
     const response = await change(
-      open().token,
+      (await open()).token,
       valid({ newPassword: 'MyJANpassphrase 2026', confirmNewPassword: 'MyJANpassphrase 2026' }),
     );
 
@@ -478,7 +481,7 @@ describe('POST /api/auth/change-password: server-side policy, whatever the clien
   });
 
   it('honours a raised minimum length from the settings', async () => {
-    db.insert(securitySettings).values({ id: 1, minPasswordLength: 30 }).run();
+    await db.insert(securitySettings).values({ id: 1, minPasswordLength: 30 });
 
     const { body } = await violationsFor(NEW_PASSWORD);
 
@@ -486,10 +489,10 @@ describe('POST /api/auth/change-password: server-side policy, whatever the clien
   });
 
   it('refuses a mismatching confirmation with a field error and changes nothing', async () => {
-    const before = credentials();
+    const before = await credentials();
 
     const response = await change(
-      open().token,
+      (await open()).token,
       valid({ confirmNewPassword: 'A different one 123' }),
     );
 
@@ -501,26 +504,26 @@ describe('POST /api/auth/change-password: server-side policy, whatever the clien
         details: { fieldErrors: { confirmNewPassword: 'PASSWORDS_DO_NOT_MATCH' } },
       },
     });
-    expect(credentials()).toStrictEqual(before);
+    expect(await credentials()).toStrictEqual(before);
   });
 });
 
 describe('POST /api/auth/change-password: password history (SEC-14)', () => {
   it('refuses the current password as the new one', async () => {
-    const before = credentials();
+    const before = await credentials();
 
     const response = await change(
-      open().token,
+      (await open()).token,
       valid({ newPassword: CURRENT, confirmNewPassword: CURRENT }),
     );
 
     expect(response.status).toBe(400);
     expect((await response.json()).error.code).toBe('PASSWORD_REUSED');
-    expect(credentials()).toStrictEqual(before);
+    expect(await credentials()).toStrictEqual(before);
   });
 
   it('remembers exactly five previous passwords: each is refused, the sixth-oldest is accepted again', async () => {
-    let token = open().token;
+    let token = (await open()).token;
     for (let n = 1; n <= 7; n++) {
       fakeClock.advance(MINUTE_MS); // distinct dates, as in real life where a change takes time
       const response = await change(token, {
@@ -532,7 +535,7 @@ describe('POST /api/auth/change-password: password history (SEC-14)', () => {
       token = cookieValue(response);
     }
 
-    const rows = historyRows();
+    const rows = await historyRows();
     expect(rows).toHaveLength(5);
     expect(rows.every((row) => row.passwordHash.startsWith('$argon2id$'))).toBe(true);
     // Password 7 is current; 6 down to 2 are the five previous ones.
@@ -571,8 +574,8 @@ describe('POST /api/auth/change-password: malformed requests', () => {
   ];
 
   it.each(bad)('rejects %s with 400 VALIDATION_ERROR and changes nothing', async (_, body) => {
-    const { token } = open();
-    const before = credentials();
+    const { token } = await open();
+    const before = await credentials();
 
     const response = await change(token, body);
 
@@ -581,8 +584,8 @@ describe('POST /api/auth/change-password: malformed requests', () => {
       error: { code: 'VALIDATION_ERROR', message: 'Nieprawidłowe dane żądania' },
     });
     expect(response.headers.getSetCookie()).toHaveLength(0);
-    expect(credentials()).toStrictEqual(before);
-    expect(resolveSession(db, token)).not.toBeNull();
+    expect(await credentials()).toStrictEqual(before);
+    expect(await resolveSession(db, token)).not.toBeNull();
   });
 
   it.each([
@@ -592,28 +595,29 @@ describe('POST /api/auth/change-password: malformed requests', () => {
   ])(
     'refuses valid input sent as %s, which a cross-site form could send',
     async (_, contentType) => {
-      const before = credentials();
+      const before = await credentials();
 
-      const response = await change(open().token, valid(), { 'content-type': contentType });
+      const response = await change((await open()).token, valid(), { 'content-type': contentType });
 
       expect(response.status).toBe(415);
-      expect(credentials()).toStrictEqual(before);
+      expect(await credentials()).toStrictEqual(before);
     },
   );
 });
 
 describe('POST /api/auth/change-password: all or nothing', () => {
   it('rolls back the hash, the history and the revocations when the last step of the transaction fails', async () => {
-    const used = open();
-    const otherDevice = open();
-    const before = credentials();
+    const used = await open();
+    const otherDevice = await open();
+    const before = await credentials();
     let seenInsideTransaction: { hashChanged: boolean; historyRows: number } | undefined;
-    vi.mocked(createSession).mockImplementationOnce(() => {
+    vi.mocked(createSession).mockImplementationOnce(async (tx) => {
       // Prove the fault really comes after the writes: at this point the transaction has
       // already replaced the hash, filed the old one and revoked the sessions.
+      const [current] = await tx.select().from(users).where(eq(users.id, userId));
       seenInsideTransaction = {
-        hashChanged: userRow()?.passwordHash !== currentHash,
-        historyRows: historyRows().length,
+        hashChanged: current?.passwordHash !== currentHash,
+        historyRows: (await tx.select().from(passwordHistory)).length,
       };
       throw new Error('injected failure before commit');
     });
@@ -624,15 +628,15 @@ describe('POST /api/auth/change-password: all or nothing', () => {
     expect(response.status).toBe(500);
     expect((await response.json()).error.code).toBe('INTERNAL_ERROR');
     expect(response.headers.getSetCookie()).toHaveLength(0);
-    expect(credentials()).toStrictEqual(before);
-    expect(resolveSession(db, used.token)).not.toBeNull();
-    expect(resolveSession(db, otherDevice.token)).not.toBeNull();
+    expect(await credentials()).toStrictEqual(before);
+    expect(await resolveSession(db, used.token)).not.toBeNull();
+    expect(await resolveSession(db, otherDevice.token)).not.toBeNull();
     // The failure was not sticky: the same request now succeeds.
     expect((await change(used.token, valid())).status).toBe(200);
   });
 
   it('lets exactly one of two simultaneous changes with the same session win, and files a single history entry', async () => {
-    const { token } = open();
+    const { token } = await open();
     const [a, b] = ['A first passphrase 11', 'A second passphrase 22'];
 
     const responses = await Promise.all([
@@ -647,17 +651,11 @@ describe('POST /api/auth/change-password: all or nothing', () => {
     const refused = responses.find((r) => r.status === 409);
     expect((await refused?.json()).error.code).toBe('PASSWORD_CHANGE_ALREADY_COMPLETED');
     expect(refused?.headers.getSetCookie()).toHaveLength(0);
-    const stored = userRow()?.passwordHash ?? '';
+    const stored = (await userRow())?.passwordHash ?? '';
     expect(await verifyPassword(stored, winner as string)).toBe(true);
     expect(await verifyPassword(stored, loser as string)).toBe(false);
-    expect(historyRows().map((r) => r.passwordHash)).toStrictEqual([currentHash]);
-    expect(
-      db
-        .select()
-        .from(sessions)
-        .all()
-        .filter((s) => s.revokedAt === null),
-    ).toHaveLength(1);
+    expect((await historyRows()).map((r) => r.passwordHash)).toStrictEqual([currentHash]);
+    expect((await db.select().from(sessions)).filter((s) => s.revokedAt === null)).toHaveLength(1);
     expect((await logIn(winner as string)).status).toBe(200);
     expect((await logIn(loser as string)).status).toBe(401);
   });
@@ -667,11 +665,11 @@ describe('POST /api/auth/change-password: logging', () => {
   const SECRET = 'log-canary-Pa55word-4471';
 
   it('never writes a password, hash or token to any log output, and only an event name and a request id', async () => {
-    db.update(users)
+    await db
+      .update(users)
       .set({ passwordHash: await hashPassword(`${SECRET}-current`) })
-      .where(eq(users.id, userId))
-      .run();
-    const { token } = open();
+      .where(eq(users.id, userId));
+    const { token } = await open();
     const output = captureOutput();
 
     const responses = [

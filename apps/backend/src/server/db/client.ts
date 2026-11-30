@@ -1,34 +1,57 @@
+import { assertAuditAnchorConfig } from '../audit/anchor';
 import { verifyIfDue } from '../audit/scheduled-verification';
 import { queueLokiShipping } from '../audit/ship-loki';
 import { detectAfterAuditCommit } from '../detection/engine';
-import { MEMORY_DB, resolveDbPath } from './config';
+import { privateFilePath } from '../security/private-file';
 import { type AppDb, createDb } from './connection';
+import { assertPostgresRole, postgresUrl } from './postgres-config';
 
-// Cached on globalThis so Next.js dev HMR re-evaluating this module reuses one connection.
 const globalForDb = globalThis as typeof globalThis & { __securedeskDb?: AppDb };
 
 function getDb(): AppDb {
   if (!globalForDb.__securedeskDb) {
-    const filename = resolveDbPath();
+    const configured = process.env.AUDIT_ANCHOR_PATH?.trim();
+    const anchor = configured && privateFilePath(configured, 'AUDIT_ANCHOR_PATH');
     globalForDb.__securedeskDb = createDb(
-      filename,
-      filename === MEMORY_DB
-        ? undefined
-        : (db, entries) => {
-            detectAfterAuditCommit(db, entries);
-            void verifyIfDue(db);
-            queueLokiShipping(db);
-          },
+      postgresUrl('DATABASE_URL'),
+      (database, entries) => {
+        void detectAfterAuditCommit(database, entries);
+        void verifyIfDue(database);
+        queueLokiShipping(database);
+      },
+      anchor || undefined,
     );
   }
   return globalForDb.__securedeskDb;
 }
 
-/**
- * The shared database. It is opened on first use, not on import: `next build` imports every
- * route module, and that must work (and must not create a database file) in a CI checkout
- * that has no DATABASE_PATH. A bad configuration therefore surfaces on the first query.
- */
 export const db: AppDb = new Proxy({} as AppDb, {
-  get: (_target, property) => Reflect.get(getDb(), property),
+  get(_target, property) {
+    const database = getDb();
+    const value = Reflect.get(database, property);
+    return typeof value === 'function' ? value.bind(database) : value;
+  },
 });
+
+export async function verifyDatabaseConnection(database: AppDb = getDb()): Promise<void> {
+  assertAuditAnchorConfig();
+  const connection = await database.$client.connect();
+  try {
+    await assertPostgresRole(connection, 'DATABASE_URL');
+    await connection.query('SELECT 1 FROM audit_log LIMIT 1');
+  } finally {
+    connection.release();
+  }
+}
+
+export async function closeDatabase(): Promise<void> {
+  const active = globalForDb.__securedeskDb;
+  delete globalForDb.__securedeskDb;
+  if (active) await active.$client.end();
+}
+
+export function registerDatabaseShutdown(): void {
+  const shutdown = () => void closeDatabase();
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
+}

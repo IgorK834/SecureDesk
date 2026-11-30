@@ -9,7 +9,7 @@ import {
   createMigratedDb,
   ensureRole,
   insertUser,
-  sqliteCode,
+  postgresCode,
 } from '../__fixtures__/test-db';
 import type { AppDb } from '../connection';
 import {
@@ -27,25 +27,26 @@ import { SEED_USERS, insertUsers, prepareNewUsers } from './users';
 let db: AppDb;
 const extraDbs: AppDb[] = [];
 
-beforeEach(() => {
-  db = createMigratedDb();
+beforeEach(async () => {
+  db = await createMigratedDb();
 });
 
-afterEach(() => {
+afterEach(async () => {
   setClockForTests();
-  db.$client.close();
-  while (extraDbs.length) extraDbs.pop()?.$client.close();
+  await db.$client.end();
+  while (extraDbs.length) await extraDbs.pop()?.$client.end();
 });
 
-const allUsers = () => db.select().from(users).all();
-const hashByLogin = () => Object.fromEntries(allUsers().map((u) => [u.login, u.passwordHash]));
+const allUsers = async () => await db.select().from(users);
+const hashByLogin = async () =>
+  Object.fromEntries((await allUsers()).map((u) => [u.login, u.passwordHash]));
 const passwordByLogin = (result: SeedResult) =>
   Object.fromEntries(result.created.map(({ login, password }) => [login, password]));
 
 describe('seedDatabase on an empty database', () => {
   it('records the seed as SYSTEM with counts and a request id', async () => {
     await seedDatabase(db);
-    expect(db.select().from(auditLog).all()).toMatchObject([
+    expect(await db.select().from(auditLog)).toMatchObject([
       {
         action: 'DATABASE_SEEDED',
         actorType: 'SYSTEM',
@@ -61,26 +62,22 @@ describe('seedDatabase on an empty database', () => {
   it('creates exactly 4 roles and 7 users, at least two in each of Manager, Employee and Guest', async () => {
     await seedDatabase(db);
 
-    expect(
-      db
-        .select({ id: roles.id })
-        .from(roles)
-        .all()
-        .map((r) => r.id)
-        .sort(),
-    ).toEqual(Object.values(ROLES).sort());
-    expect(allUsers()).toHaveLength(7);
-    const perRole = (roleId: string) => allUsers().filter((u) => u.roleId === roleId).length;
-    expect(perRole(ROLES.ADMINISTRATOR)).toBe(1);
-    expect(perRole(ROLES.MANAGER)).toBeGreaterThanOrEqual(2);
-    expect(perRole(ROLES.EMPLOYEE)).toBeGreaterThanOrEqual(2);
-    expect(perRole(ROLES.GUEST)).toBeGreaterThanOrEqual(2);
+    expect((await db.select({ id: roles.id }).from(roles)).map((r) => r.id).sort()).toEqual(
+      Object.values(ROLES).sort(),
+    );
+    expect(await allUsers()).toHaveLength(7);
+    const perRole = async (roleId: string) =>
+      (await allUsers()).filter((u) => u.roleId === roleId).length;
+    expect(await perRole(ROLES.ADMINISTRATOR)).toBe(1);
+    expect(await perRole(ROLES.MANAGER)).toBeGreaterThanOrEqual(2);
+    expect(await perRole(ROLES.EMPLOYEE)).toBeGreaterThanOrEqual(2);
+    expect(await perRole(ROLES.GUEST)).toBeGreaterThanOrEqual(2);
   });
 
   it('stores only Argon2id hashes and forces a password change for every account', async () => {
     await seedDatabase(db);
 
-    for (const user of allUsers()) {
+    for (const user of await allUsers()) {
       expect(user.passwordHash, user.login).toMatch(/^\$argon2id\$/);
       expect(user.mustChangePassword, user.login).toBe(true);
       expect(user.passwordChangedAt, user.login).toBeNull();
@@ -94,7 +91,7 @@ describe('seedDatabase on an empty database', () => {
       SEED_USERS.map((u) => u.login).sort(),
     );
     expect(result.skipped).toEqual([]);
-    const hashes = hashByLogin();
+    const hashes = await hashByLogin();
     for (const { login, password } of result.created) {
       expect(password).toHaveLength(16);
       expect(await verify(hashes[login] as string, password), login).toBe(true);
@@ -105,18 +102,11 @@ describe('seedDatabase on an empty database', () => {
     await seedDatabase(db);
 
     expect(
-      db
-        .select({ code: permissions.code })
-        .from(permissions)
-        .all()
-        .map((p) => p.code)
-        .sort(),
+      (await db.select({ code: permissions.code }).from(permissions)).map((p) => p.code).sort(),
     ).toEqual(Object.values(PERMISSIONS).sort());
-    const linked = db
-      .select()
-      .from(rolePermissions)
-      .all()
-      .map((l) => `${l.roleId}|${l.permissionId}`);
+    const linked = (await db.select().from(rolePermissions)).map(
+      (l) => `${l.roleId}|${l.permissionId}`,
+    );
     const expected = Object.entries(ROLE_PERMISSIONS).flatMap(([roleId, codes]) =>
       codes.map((code) => `${roleId}|${code}`),
     );
@@ -127,7 +117,7 @@ describe('seedDatabase on an empty database', () => {
   it('creates the single settings row with the variant-2 defaults', async () => {
     await seedDatabase(db);
 
-    expect(db.select().from(securitySettings).all()).toMatchObject([
+    expect(await db.select().from(securitySettings)).toMatchObject([
       {
         id: 1,
         minPasswordLength: 12,
@@ -141,7 +131,7 @@ describe('seedDatabase on an empty database', () => {
   it('registers both honeytokens without creating a user or seed credential for either', async () => {
     const result = await seedDatabase(db);
 
-    expect(db.select().from(honeytokens).all()).toMatchObject([
+    expect(await db.select().from(honeytokens)).toMatchObject([
       {
         id: 'account-trap-backup-admin',
         kind: 'ACCOUNT_TRAP',
@@ -157,7 +147,7 @@ describe('seedDatabase on an empty database', () => {
         enabled: true,
       },
     ]);
-    expect(allUsers().some((user) => user.loginNormalized === 'backup_admin')).toBe(false);
+    expect((await allUsers()).some((user) => user.loginNormalized === 'backup_admin')).toBe(false);
     expect(result.created.some(({ login }) => normalizeLogin(login) === 'backup_admin')).toBe(
       false,
     );
@@ -169,9 +159,9 @@ describe('seedDatabase on an empty database', () => {
 
     await seedDatabase(db);
 
-    const admin = allUsers().find((u) => u.login === 'ADMIN');
+    const admin = (await allUsers()).find((u) => u.login === 'ADMIN');
     expect(admin?.temporaryPasswordExpiresAt).toBeNull();
-    const others = allUsers().filter((u) => u.login !== 'ADMIN');
+    const others = (await allUsers()).filter((u) => u.login !== 'ADMIN');
     expect(others).toHaveLength(6);
     for (const user of others) {
       expect(user.temporaryPasswordExpiresAt, user.login).toEqual(
@@ -184,7 +174,7 @@ describe('seedDatabase on an empty database', () => {
   it('makes ADMIN an Administrator who satisfies the protected-account invariants', async () => {
     await seedDatabase(db);
 
-    const admin = allUsers().find((u) => u.loginNormalized === 'admin');
+    const admin = (await allUsers()).find((u) => u.loginNormalized === 'admin');
     expect(admin).toMatchObject({
       login: 'ADMIN',
       firstName: 'System',
@@ -195,10 +185,10 @@ describe('seedDatabase on an empty database', () => {
     });
     // The database trigger protects the row whose normalized login is 'admin', so the seed
     // must store exactly that value for the protection to apply.
-    const error = captureError(() =>
-      db.$client.prepare("DELETE FROM users WHERE login = 'ADMIN'").run(),
+    const error = await captureError(
+      async () => await db.$client.query("DELETE FROM users WHERE login = 'ADMIN'"),
     );
-    expect(sqliteCode(error)).toBe('SQLITE_CONSTRAINT_TRIGGER');
+    expect(postgresCode(error)).toBe('23514');
   });
 
   it('uses fixed logins and distinct, realistic names (needed by the personal-data password rule tests)', () => {
@@ -223,7 +213,7 @@ describe('running the seed again', () => {
     await seedDatabase(db);
     const counts = () =>
       [roles, permissions, rolePermissions, securitySettings, users].map(
-        (t) => db.select().from(t).all().length,
+        async (t) => (await db.select().from(t)).length,
       );
     const before = counts();
 
@@ -236,21 +226,19 @@ describe('running the seed again', () => {
 
   it('never changes the hash of an account whose password was changed in between', async () => {
     await seedDatabase(db);
-    db.$client
-      .prepare(
-        "UPDATE users SET password_hash = 'hash-chosen-by-the-user', must_change_password = 0 WHERE login = 'employee1'",
-      )
-      .run();
-    const before = hashByLogin();
+    await db.$client.query(
+      "UPDATE users SET password_hash = 'hash-chosen-by-the-user', must_change_password = false WHERE login = 'employee1'",
+    );
+    const before = await hashByLogin();
 
     await seedDatabase(db);
 
-    expect(hashByLogin()).toEqual(before);
-    expect(hashByLogin().employee1).toBe('hash-chosen-by-the-user');
+    expect(await hashByLogin()).toEqual(before);
+    expect((await hashByLogin()).employee1).toBe('hash-chosen-by-the-user');
   });
 
   it('matches existing accounts by normalized login, so a differently-cased account is not duplicated', async () => {
-    insertUser(db, {
+    await insertUser(db, {
       login: 'EMPLOYEE1',
       roleId: ROLES.EMPLOYEE,
       passwordHash: 'pre-existing-hash',
@@ -258,21 +246,21 @@ describe('running the seed again', () => {
 
     const result = await seedDatabase(db);
 
-    expect(allUsers()).toHaveLength(7);
-    expect(hashByLogin().EMPLOYEE1).toBe('pre-existing-hash');
+    expect(await allUsers()).toHaveLength(7);
+    expect((await hashByLogin()).EMPLOYEE1).toBe('pre-existing-hash');
     expect(result.skipped).toEqual(['employee1']);
     expect(result.created).toHaveLength(6);
   });
 
   it('recreates only a missing account, with a new password, and leaves the others untouched', async () => {
     await seedDatabase(db);
-    const before = hashByLogin();
-    db.$client.prepare("DELETE FROM users WHERE login = 'guest2'").run();
+    const before = await hashByLogin();
+    await db.$client.query("DELETE FROM users WHERE login = 'guest2'");
 
     const result = await seedDatabase(db);
 
     expect(result.created.map((c) => c.login)).toEqual(['guest2']);
-    const after = hashByLogin();
+    const after = await hashByLogin();
     expect(after.guest2).not.toBe(before.guest2);
     expect({ ...after, guest2: '' }).toEqual({ ...before, guest2: '' });
   });
@@ -286,19 +274,15 @@ describe('running the seed again', () => {
 
 describe('two seeds on two empty databases', () => {
   it('produce different passwords and different hashes for the same login (no hard-coded secret)', async () => {
-    const otherDb = createMigratedDb();
+    const otherDb = await createMigratedDb();
     extraDbs.push(otherDb);
 
     const first = await seedDatabase(db);
     const second = await seedDatabase(otherDb);
 
-    const firstHashes = hashByLogin();
+    const firstHashes = await hashByLogin();
     const secondHashes = Object.fromEntries(
-      otherDb
-        .select()
-        .from(users)
-        .all()
-        .map((u) => [u.login, u.passwordHash]),
+      (await otherDb.select().from(users)).map((u) => [u.login, u.passwordHash]),
     );
     for (const { login } of SEED_USERS) {
       expect(passwordByLogin(first)[login], login).not.toBe(passwordByLogin(second)[login]);
@@ -311,36 +295,30 @@ describe('seeding is all-or-nothing', () => {
   it('rolls everything back when one step fails, instead of leaving a half-seeded database', async () => {
     // A role that owns the name "Manager" under another id makes the seed's own manager role
     // conflict and be skipped, so linking permissions to it fails the foreign key mid-way.
-    db.insert(roles).values({ id: 'legacy', name: 'Manager', description: 'pre-existing' }).run();
+    await db.insert(roles).values({ id: 'legacy', name: 'Manager', description: 'pre-existing' });
 
     await expect(seedDatabase(db)).rejects.toThrow();
 
-    expect(allUsers()).toHaveLength(0);
-    expect(db.select().from(permissions).all()).toHaveLength(0);
-    expect(db.select().from(securitySettings).all()).toHaveLength(0);
-    expect(
-      db
-        .select()
-        .from(roles)
-        .all()
-        .map((r) => r.id),
-    ).toEqual(['legacy']);
+    expect(await allUsers()).toHaveLength(0);
+    expect(await db.select().from(permissions)).toHaveLength(0);
+    expect(await db.select().from(securitySettings)).toHaveLength(0);
+    expect((await db.select().from(roles)).map((r) => r.id)).toEqual(['legacy']);
   });
 
   it('does not report a password for an account that another seed created after this one prepared', async () => {
     const prepared = await prepareNewUsers(db);
     // A concurrent seed wins the race for guest1 between prepare and insert.
-    Object.values(ROLES).forEach((roleId) => ensureRole(db, roleId));
-    insertUser(db, {
+    Object.values(ROLES).forEach(async (roleId) => await ensureRole(db, roleId));
+    await insertUser(db, {
       login: 'guest1',
       roleId: ROLES.GUEST,
       passwordHash: 'written-by-a-concurrent-seed',
     });
 
-    const created = db.transaction((tx) => insertUsers(tx, prepared));
+    const created = await db.transaction(async (tx) => await insertUsers(tx, prepared));
 
     expect(created.map(({ user }) => user.login)).toHaveLength(6);
     expect(created.map(({ user }) => user.login)).not.toContain('guest1');
-    expect(hashByLogin().guest1).toBe('written-by-a-concurrent-seed');
+    expect((await hashByLogin()).guest1).toBe('written-by-a-concurrent-seed');
   });
 });

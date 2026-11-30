@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm';
-import { check, integer, sqliteTable, text } from 'drizzle-orm/sqlite-core';
+import { boolean, check, integer, pgTable, timestamp, uuid } from 'drizzle-orm/pg-core';
 import { clock } from '../../time/clock';
 import { users } from './users';
 
@@ -12,12 +12,12 @@ import { users } from './users';
  *
  * `password_max_age_days` NULL means password expiry is disabled.
  */
-export const securitySettings = sqliteTable(
+export const securitySettings = pgTable(
   'security_settings',
   {
     id: integer('id').primaryKey(),
     minPasswordLength: integer('min_password_length').notNull().default(12),
-    rejectPersonalDataInPassword: integer('reject_personal_data_in_password', { mode: 'boolean' })
+    rejectPersonalDataInPassword: boolean('reject_personal_data_in_password')
       .notNull()
       .default(false),
     passwordMaxAgeDays: integer('password_max_age_days'),
@@ -28,12 +28,12 @@ export const securitySettings = sqliteTable(
       .notNull()
       .default(8),
     securityEventRetentionDays: integer('security_event_retention_days').notNull().default(90),
-    updatedAt: integer('updated_at', { mode: 'timestamp_ms' })
+    updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' })
       .notNull()
       .$defaultFn(() => clock.now())
       .$onUpdateFn(() => clock.now()),
     // NULL while the row still holds the seeded defaults; otherwise the administrator who changed it.
-    updatedBy: text('updated_by').references(() => users.id),
+    updatedBy: uuid('updated_by').references(() => users.id),
   },
   (t) => [
     check('security_settings_singleton_check', sql`${t.id} = 1`),

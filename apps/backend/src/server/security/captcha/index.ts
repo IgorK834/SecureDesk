@@ -128,8 +128,8 @@ export async function verifyCaptchaOrThrow(
       : { recordProviderError: !result.ok && result.reason === 'UNAVAILABLE' };
   if (result.ok) return;
 
-  recordIpFailure(context.db, { ipKey: context.ipKey, kind: 'CAPTCHA', now: context.now });
-  recordAggregated(context.db, {
+  await recordIpFailure(context.db, { ipKey: context.ipKey, kind: 'CAPTCHA', now: context.now });
+  await recordAggregated(context.db, {
     type: 'CAPTCHA_FAILED',
     requestId: context.requestId,
     ipKey: context.ipKey,
@@ -139,7 +139,7 @@ export async function verifyCaptchaOrThrow(
 
   if (result.reason === 'UNAVAILABLE') {
     if (recordProviderError) {
-      recordSecurityEvent(context.db, {
+      await recordSecurityEvent(context.db, {
         type: 'CAPTCHA_PROVIDER_ERROR',
         requestId: context.requestId,
         ipKey: context.ipKey,

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { check, index, integer, sqliteTable, text } from 'drizzle-orm/sqlite-core';
+import { check, index, pgTable, text, timestamp, uuid } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { clock } from '../../time/clock';
 import { users } from './users';
@@ -19,24 +19,24 @@ export type AuthStage = (typeof AUTH_STAGES)[number];
  * is revoked by setting `revoked_at`, and `auth_stage` is what restricts a session that still
  * owes a password change (the CHECK keeps the stage set closed at the database level).
  */
-export const sessions = sqliteTable(
+export const sessions = pgTable(
   'sessions',
   {
-    id: text('id')
+    id: uuid('id')
       .primaryKey()
       .$defaultFn(() => randomUUID()),
-    userId: text('user_id')
+    userId: uuid('user_id')
       .notNull()
       .references(() => users.id),
     tokenHash: text('token_hash').notNull().unique(),
-    createdAt: integer('created_at', { mode: 'timestamp_ms' })
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' })
       .notNull()
       .$defaultFn(() => clock.now()),
-    lastActivityAt: integer('last_activity_at', { mode: 'timestamp_ms' })
+    lastActivityAt: timestamp('last_activity_at', { withTimezone: true, mode: 'date' })
       .notNull()
       .$defaultFn(() => clock.now()),
-    expiresAt: integer('expires_at', { mode: 'timestamp_ms' }).notNull(),
-    revokedAt: integer('revoked_at', { mode: 'timestamp_ms' }),
+    expiresAt: timestamp('expires_at', { withTimezone: true, mode: 'date' }).notNull(),
+    revokedAt: timestamp('revoked_at', { withTimezone: true, mode: 'date' }),
     authStage: text('auth_stage', { enum: AUTH_STAGES }).notNull(),
   },
   (t) => [

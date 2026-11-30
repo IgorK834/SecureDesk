@@ -11,5 +11,5 @@ export const GET = defineRoute({
   name: 'admin.security_events.list',
   auth: { stages: ['FULLY_AUTHENTICATED'], permission: PERMISSIONS.SECURITY_EVENTS_READ },
   query: SecurityEventsQuery,
-  handler: ({ query }) => noStoreJson(listSecurityEvents(db, query)),
+  handler: async ({ query }) => noStoreJson(await listSecurityEvents(db, query)),
 });

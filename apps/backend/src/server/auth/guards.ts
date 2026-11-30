@@ -36,13 +36,13 @@ export interface GuardOptions {
  * touches the session only once everything has passed. A refused request, including one from an
  * attacker who replays an old cookie against a forbidden endpoint, never extends a session.
  */
-export function requireStage(
+export async function requireStage(
   request: NextRequest,
   stages: readonly AuthStage[],
   options: GuardOptions = {},
-): ResolvedSession {
+): Promise<ResolvedSession> {
   return requireResolvedStage(
-    resolveSession(db, readSessionToken(request), {
+    await resolveSession(db, readSessionToken(request), {
       requestId: randomUUID(),
       ip: resolveClientIp(request.headers, process.env).raw,
     }),

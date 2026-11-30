@@ -21,32 +21,32 @@ setUpSharedTestDb();
 const fakeClock = new FakeClock(T0);
 let userId: string;
 
-beforeEach(() => {
+beforeEach(async () => {
   fakeClock.set(T0);
   fakeClock.install();
-  db.transaction((tx) => seedRbac(tx));
-  userId = insertUser(db);
+  await db.transaction(async (tx) => await seedRbac(tx));
+  userId = await insertUser(db);
 });
 
 afterEach(() => fakeClock.uninstall());
 
-const open = (stage: AuthStage = 'FULLY_AUTHENTICATED', forUser: string = userId) =>
-  createSession(db, forUser, stage);
+const open = async (stage: AuthStage = 'FULLY_AUTHENTICATED', forUser: string = userId) =>
+  await createSession(db, forUser, stage);
 
 // The two ways routes use the guard: any signed-in stage (me, logout) or a fully authenticated one.
-const requireSession = (request: NextRequest, options?: GuardOptions) =>
-  requireStage(request, AUTH_STAGES, options);
-const requireFullSession = (request: NextRequest, options?: GuardOptions) =>
-  requireStage(request, ['FULLY_AUTHENTICATED'], options);
+const requireSession = async (request: NextRequest, options?: GuardOptions) =>
+  await requireStage(request, AUTH_STAGES, options);
+const requireFullSession = async (request: NextRequest, options?: GuardOptions) =>
+  await requireStage(request, ['FULLY_AUTHENTICATED'], options);
 
 const requestWith = (token?: string) =>
   new NextRequest('http://localhost:3000/api/anything', {
     headers: token === undefined ? {} : { cookie: `${sessionCookieName()}=${token}` },
   });
 
-function refusal(action: () => unknown): ApiError {
+async function refusal(action: () => Promise<unknown>): Promise<ApiError> {
   try {
-    action();
+    await action();
   } catch (error) {
     if (error instanceof ApiError) return error;
     throw error;
@@ -54,12 +54,12 @@ function refusal(action: () => unknown): ApiError {
   throw new Error('expected the guard to refuse the request');
 }
 
-const lastActivity = (sessionId: string) =>
-  db.select().from(sessions).where(eq(sessions.id, sessionId)).get()?.lastActivityAt;
+const lastActivity = async (sessionId: string) =>
+  (await db.select().from(sessions).where(eq(sessions.id, sessionId)))[0]?.lastActivityAt;
 
 describe('401 AUTH_REQUIRED: not signed in', () => {
-  const expectNotSignedIn = (action: () => unknown) => {
-    const error = refusal(action);
+  const expectNotSignedIn = async (action: () => Promise<unknown>) => {
+    const error = await refusal(action);
     expect([error.status, error.code, error.message]).toStrictEqual([
       401,
       'AUTH_REQUIRED',
@@ -73,83 +73,83 @@ describe('401 AUTH_REQUIRED: not signed in', () => {
     ['carries a token that was never issued', () => requestWith('A'.repeat(43))],
     [
       'carries a revoked token',
-      () => {
-        const { token, session } = open();
-        revokeSession(db, session.id);
+      async () => {
+        const { token, session } = await open();
+        await revokeSession(db, session.id);
         return requestWith(token);
       },
     ],
     [
       'carries the token of a session idle for 15 minutes',
-      () => {
-        const { token } = open();
+      async () => {
+        const { token } = await open();
         fakeClock.advance(15 * MINUTE_MS);
         return requestWith(token);
       },
     ],
     [
       'carries the token of a session older than 12 hours',
-      () => {
-        const { token, session } = open();
+      async () => {
+        const { token, session } = await open();
         fakeClock.advance(11 * HOUR_MS);
-        db.update(sessions)
+        await db
+          .update(sessions)
           .set({ lastActivityAt: fakeClock.now() })
-          .where(eq(sessions.id, session.id))
-          .run();
+          .where(eq(sessions.id, session.id));
         fakeClock.advance(HOUR_MS);
         return requestWith(token);
       },
     ],
     [
       'carries the token of a blocked user',
-      () => {
-        const { token } = open();
-        db.update(users).set({ isBlocked: true }).where(eq(users.id, userId)).run();
+      async () => {
+        const { token } = await open();
+        await db.update(users).set({ isBlocked: true }).where(eq(users.id, userId));
         return requestWith(token);
       },
     ],
-  ])('every guard answers the same when the request %s', (_, makeRequest) => {
-    const request = makeRequest();
+  ])('every guard answers the same when the request %s', async (_, makeRequest) => {
+    const request = await makeRequest();
 
-    expectNotSignedIn(() => requireSession(request));
-    expectNotSignedIn(() => requireFullSession(request));
-    expectNotSignedIn(() => requireStage(request, ['PASSWORD_EXPIRED']));
+    await expectNotSignedIn(async () => await requireSession(request));
+    await expectNotSignedIn(async () => await requireFullSession(request));
+    await expectNotSignedIn(async () => await requireStage(request, ['PASSWORD_EXPIRED']));
   });
 });
 
 describe('a valid session', () => {
-  it('is admitted by every guard that allows its stage, with the user and permissions', () => {
-    const { token, session } = open();
+  it('is admitted by every guard that allows its stage, with the user and permissions', async () => {
+    const { token, session } = await open();
 
     for (const guard of [requireSession, requireFullSession]) {
-      const resolved = guard(requestWith(token));
+      const resolved = await guard(requestWith(token));
       expect(resolved.session.id).toBe(session.id);
       expect(resolved.user.id).toBe(userId);
       expect(resolved.permissions).toContain(PERMISSIONS.TICKETS_CREATE);
     }
-    expect(requireStage(requestWith(token), ['FULLY_AUTHENTICATED']).user.id).toBe(userId);
+    expect((await requireStage(requestWith(token), ['FULLY_AUTHENTICATED'])).user.id).toBe(userId);
   });
 
   // Recording activity is the route wrapper's job (it runs after the checks that follow this
   // one, such as CSRF), so a guard that touched the session itself would count requests the
   // wrapper later refuses. The wrapper's own tests cover the touch.
-  it('does not record activity itself: the idle clock is left alone', () => {
-    const { token, session } = open();
+  it('does not record activity itself: the idle clock is left alone', async () => {
+    const { token, session } = await open();
     fakeClock.advance(10 * MINUTE_MS);
 
-    requireFullSession(requestWith(token));
+    await requireFullSession(requestWith(token));
 
-    expect(lastActivity(session.id)).toStrictEqual(T0);
+    expect(await lastActivity(session.id)).toStrictEqual(T0);
   });
 });
 
 describe('403 AUTH_PASSWORD_CHANGE_REQUIRED: a password change is still owed', () => {
   it.each<AuthStage>(['INITIAL_PASSWORD_CHANGE', 'PASSWORD_EXPIRED'])(
     'keeps a %s session out of endpoints that need a fully authenticated one',
-    (stage) => {
-      const { token } = open(stage);
+    async (stage) => {
+      const { token } = await open(stage);
 
-      const error = refusal(() => requireFullSession(requestWith(token)));
+      const error = await refusal(async () => await requireFullSession(requestWith(token)));
 
       expect([error.status, error.code, error.message]).toStrictEqual([
         403,
@@ -161,30 +161,35 @@ describe('403 AUTH_PASSWORD_CHANGE_REQUIRED: a password change is still owed', (
 
   it.each<AuthStage>(['INITIAL_PASSWORD_CHANGE', 'PASSWORD_EXPIRED'])(
     'still lets a %s session through the endpoints open to every stage (me, logout)',
-    (stage) => {
-      const { token } = open(stage);
+    async (stage) => {
+      const { token } = await open(stage);
 
-      expect(requireSession(requestWith(token)).session.authStage).toBe(stage);
+      expect((await requireSession(requestWith(token))).session.authStage).toBe(stage);
     },
   );
 
-  it('lets each restricted stage use only the endpoint made for it', () => {
-    const initial = open('INITIAL_PASSWORD_CHANGE');
-    const expired = open('PASSWORD_EXPIRED');
+  it('lets each restricted stage use only the endpoint made for it', async () => {
+    const initial = await open('INITIAL_PASSWORD_CHANGE');
+    const expired = await open('PASSWORD_EXPIRED');
 
-    expect(() =>
-      requireStage(requestWith(initial.token), ['INITIAL_PASSWORD_CHANGE']),
-    ).not.toThrow();
+    await expect(
+      (async () => await requireStage(requestWith(initial.token), ['INITIAL_PASSWORD_CHANGE']))(),
+    ).resolves.toBeDefined();
     expect(
-      refusal(() => requireStage(requestWith(expired.token), ['INITIAL_PASSWORD_CHANGE'])).code,
+      (await refusal(() => requireStage(requestWith(expired.token), ['INITIAL_PASSWORD_CHANGE'])))
+        .code,
     ).toBe('AUTH_PASSWORD_CHANGE_REQUIRED');
-    expect(() => requireStage(requestWith(expired.token), ['PASSWORD_EXPIRED'])).not.toThrow();
+    await expect(
+      (async () => await requireStage(requestWith(expired.token), ['PASSWORD_EXPIRED']))(),
+    ).resolves.toBeDefined();
   });
 
-  it('answers AUTH_FORBIDDEN, not "change your password", when a fully authenticated session calls a restricted-stage endpoint', () => {
-    const { token } = open('FULLY_AUTHENTICATED');
+  it('answers AUTH_FORBIDDEN, not "change your password", when a fully authenticated session calls a restricted-stage endpoint', async () => {
+    const { token } = await open('FULLY_AUTHENTICATED');
 
-    const error = refusal(() => requireStage(requestWith(token), ['INITIAL_PASSWORD_CHANGE']));
+    const error = await refusal(
+      async () => await requireStage(requestWith(token), ['INITIAL_PASSWORD_CHANGE']),
+    );
 
     expect([error.status, error.code, error.message]).toStrictEqual([
       403,
@@ -195,64 +200,74 @@ describe('403 AUTH_PASSWORD_CHANGE_REQUIRED: a password change is still owed', (
 });
 
 describe('403 AUTH_FORBIDDEN: the role does not grant the permission', () => {
-  it('admits a role that has the permission', () => {
-    const { token } = open();
+  it('admits a role that has the permission', async () => {
+    const { token } = await open();
 
-    expect(() =>
-      requireFullSession(requestWith(token), { permission: PERMISSIONS.TICKETS_CREATE }),
-    ).not.toThrow();
+    await expect(
+      (async () =>
+        await requireFullSession(requestWith(token), { permission: PERMISSIONS.TICKETS_CREATE }))(),
+    ).resolves.toBeDefined();
   });
 
-  it('refuses a role that lacks it', () => {
-    const { token } = open();
+  it('refuses a role that lacks it', async () => {
+    const { token } = await open();
 
-    const error = refusal(() =>
-      requireFullSession(requestWith(token), { permission: PERMISSIONS.USERS_CREATE }),
+    const error = await refusal(
+      async () =>
+        await requireFullSession(requestWith(token), { permission: PERMISSIONS.USERS_CREATE }),
     );
 
     expect([error.status, error.code]).toStrictEqual([403, 'AUTH_FORBIDDEN']);
   });
 
-  it('admits a role that has at least one permission of a list, and refuses one that has none', () => {
-    const { token } = open();
+  it('admits a role that has at least one permission of a list, and refuses one that has none', async () => {
+    const { token } = await open();
 
-    expect(() =>
-      requireFullSession(requestWith(token), {
-        permission: [PERMISSIONS.USERS_CREATE, PERMISSIONS.TICKETS_CREATE],
-      }),
-    ).not.toThrow();
-    const error = refusal(() =>
-      requireFullSession(requestWith(token), {
-        permission: [PERMISSIONS.USERS_CREATE, PERMISSIONS.USERS_READ],
-      }),
+    await expect(
+      (async () =>
+        await requireFullSession(requestWith(token), {
+          permission: [PERMISSIONS.USERS_CREATE, PERMISSIONS.TICKETS_CREATE],
+        }))(),
+    ).resolves.toBeDefined();
+    const error = await refusal(
+      async () =>
+        await requireFullSession(requestWith(token), {
+          permission: [PERMISSIONS.USERS_CREATE, PERMISSIONS.USERS_READ],
+        }),
     );
     expect(error.code).toBe('AUTH_FORBIDDEN');
   });
 
-  it('refuses everyone when the list of permissions is empty (deny by default)', () => {
-    const { token } = open();
+  it('refuses everyone when the list of permissions is empty (deny by default)', async () => {
+    const { token } = await open();
 
-    expect(refusal(() => requireFullSession(requestWith(token), { permission: [] })).code).toBe(
-      'AUTH_FORBIDDEN',
-    );
+    expect(
+      (await refusal(async () => await requireFullSession(requestWith(token), { permission: [] })))
+        .code,
+    ).toBe('AUTH_FORBIDDEN');
   });
 
-  it('refuses a role that has no permissions at all', () => {
-    const memberId = insertUser(db, { login: 'member1', roleId: ensureRole(db, 'no-permissions') });
-    const { token } = open('FULLY_AUTHENTICATED', memberId);
+  it('refuses a role that has no permissions at all', async () => {
+    const memberId = await insertUser(db, {
+      login: 'member1',
+      roleId: await ensureRole(db, 'no-permissions'),
+    });
+    const { token } = await open('FULLY_AUTHENTICATED', memberId);
 
-    const error = refusal(() =>
-      requireFullSession(requestWith(token), { permission: PERMISSIONS.TICKETS_CREATE }),
+    const error = await refusal(
+      async () =>
+        await requireFullSession(requestWith(token), { permission: PERMISSIONS.TICKETS_CREATE }),
     );
 
     expect(error.code).toBe('AUTH_FORBIDDEN');
   });
 
-  it('reports a pending password change before a missing permission', () => {
-    const { token } = open('INITIAL_PASSWORD_CHANGE');
+  it('reports a pending password change before a missing permission', async () => {
+    const { token } = await open('INITIAL_PASSWORD_CHANGE');
 
-    const error = refusal(() =>
-      requireFullSession(requestWith(token), { permission: PERMISSIONS.USERS_CREATE }),
+    const error = await refusal(
+      async () =>
+        await requireFullSession(requestWith(token), { permission: PERMISSIONS.USERS_CREATE }),
     );
 
     expect(error.code).toBe('AUTH_PASSWORD_CHANGE_REQUIRED');
@@ -265,32 +280,39 @@ describe('a refused request never extends a session', () => {
   it.each([
     [
       'wrong stage',
-      (token: string) => requireFullSession(requestWith(token)),
+      async (token: string) => await requireFullSession(requestWith(token)),
       'INITIAL_PASSWORD_CHANGE' as const,
     ],
     [
       'missing permission',
-      (token: string) =>
-        requireFullSession(requestWith(token), { permission: PERMISSIONS.USERS_CREATE }),
+      async (token: string) =>
+        await requireFullSession(requestWith(token), { permission: PERMISSIONS.USERS_CREATE }),
       'FULLY_AUTHENTICATED' as const,
     ],
-  ])('(%s): last activity stays put and the idle timeout still fires', (_, attempt, stage) => {
-    const { token, session } = open(stage);
-    fakeClock.advance(10 * MINUTE_MS);
+  ])(
+    '(%s): last activity stays put and the idle timeout still fires',
+    async (_, attempt, stage) => {
+      const { token, session } = await open(stage);
+      fakeClock.advance(10 * MINUTE_MS);
 
-    expect(() => attempt(token)).toThrow(ApiError);
-    expect(lastActivity(session.id)).toStrictEqual(T0);
+      await expect((async () => await attempt(token))()).rejects.toThrow(ApiError);
+      expect(await lastActivity(session.id)).toStrictEqual(T0);
 
-    // 16 minutes after the last real activity, only 6 after the refused request.
-    fakeClock.advance(6 * MINUTE_MS);
-    expect(refusal(() => requireSession(requestWith(token))).code).toBe('AUTH_REQUIRED');
-  });
+      // 16 minutes after the last real activity, only 6 after the refused request.
+      fakeClock.advance(6 * MINUTE_MS);
+      expect((await refusal(async () => await requireSession(requestWith(token)))).code).toBe(
+        'AUTH_REQUIRED',
+      );
+    },
+  );
 
-  it('does not touch the stored session when the token is unknown', () => {
-    const { session } = open();
+  it('does not touch the stored session when the token is unknown', async () => {
+    const { session } = await open();
 
-    expect(() => requireSession(requestWith('A'.repeat(43)))).toThrow(ApiError);
+    await expect((async () => await requireSession(requestWith('A'.repeat(43))))()).rejects.toThrow(
+      ApiError,
+    );
 
-    expect(lastActivity(session.id)).toStrictEqual(T0);
+    expect(await lastActivity(session.id)).toStrictEqual(T0);
   });
 });

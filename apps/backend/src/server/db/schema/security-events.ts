@@ -1,9 +1,16 @@
 import { randomUUID } from 'node:crypto';
 import { sql } from 'drizzle-orm';
-import { check, index, integer, sqliteTable, text } from 'drizzle-orm/sqlite-core';
+import { check, customType, index, pgTable, text, timestamp, uuid } from 'drizzle-orm/pg-core';
 import { clock } from '../../time/clock';
 import { honeytokens } from './honeytokens';
 import { users } from './users';
+
+// The service validates JSON at its existing serialization boundary.
+const jsonText = customType<{ data: string; driverData: unknown }>({
+  dataType: () => 'jsonb',
+  toDriver: (value) => value,
+  fromDriver: (value) => JSON.stringify(value),
+});
 
 export const SECURITY_EVENT_SEVERITIES = ['INFO', 'WARNING', 'CRITICAL'] as const;
 export const ALERT_STATUSES = ['NONE', 'PENDING', 'SENT', 'FAILED', 'SUPPRESSED'] as const;
@@ -17,30 +24,30 @@ export type AlertStatus = (typeof ALERT_STATUSES)[number];
  * severity and the shape of `details` (JSON text). Nothing secret is stored here: no password,
  * hash, token, CAPTCHA response or answer. `ip_key` and `user_agent` (cut to 200 characters) are
  * personal data, so rows are purged after `security_settings.security_event_retention_days`.
- * Timestamps are UTC epoch milliseconds.
+ * Timestamps are timezone-aware.
  */
-export const securityEvents = sqliteTable(
+export const securityEvents = pgTable(
   'security_events',
   {
-    id: text('id')
+    id: uuid('id')
       .primaryKey()
       .$defaultFn(() => randomUUID()),
     type: text('type').notNull(),
     severity: text('severity', { enum: SECURITY_EVENT_SEVERITIES }).notNull(),
-    occurredAt: integer('occurred_at', { mode: 'timestamp_ms' })
+    occurredAt: timestamp('occurred_at', { withTimezone: true, mode: 'date' })
       .notNull()
       .$defaultFn(() => clock.now()),
     ipKey: text('ip_key'),
     userAgent: text('user_agent'),
     loginNormalized: text('login_normalized'),
-    userId: text('user_id').references(() => users.id),
+    userId: uuid('user_id').references(() => users.id),
     honeytokenId: text('honeytoken_id').references(() => honeytokens.id),
-    details: text('details').notNull(),
+    details: jsonText('details').notNull(),
     requestId: text('request_id').notNull(),
-    acknowledgedAt: integer('acknowledged_at', { mode: 'timestamp_ms' }),
-    acknowledgedBy: text('acknowledged_by').references(() => users.id),
+    acknowledgedAt: timestamp('acknowledged_at', { withTimezone: true, mode: 'date' }),
+    acknowledgedBy: uuid('acknowledged_by').references(() => users.id),
     alertStatus: text('alert_status', { enum: ALERT_STATUSES }).notNull().default('NONE'),
-    alertAttemptedAt: integer('alert_attempted_at', { mode: 'timestamp_ms' }),
+    alertAttemptedAt: timestamp('alert_attempted_at', { withTimezone: true, mode: 'date' }),
   },
   (t) => [
     index('security_events_occurred_at_idx').on(t.occurredAt),

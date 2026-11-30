@@ -28,31 +28,30 @@ type TicketDb = Pick<AppDb, 'select' | 'insert' | 'update'>;
  * The ticket, or "not found" when it is missing OR the actor may not read it. The two cases throw
  * the same error, so a caller can never learn that a ticket they may not see exists.
  */
-function readableTicket(db: TicketDb, actor: TicketActor, id: string): TicketRow {
-  const ticket = db.select().from(tickets).where(eq(tickets.id, id)).get();
+async function readableTicket(db: TicketDb, actor: TicketActor, id: string): Promise<TicketRow> {
+  const ticket = (await db.select().from(tickets).where(eq(tickets.id, id)))[0];
   if (!ticket) throw new NotFoundError();
   if (!canReadTicket(actor, ticket)) throw new ObjectAccessDeniedError('TICKET');
   return ticket;
 }
 
-export function listTickets(
+export async function listTickets(
   db: TicketDb,
   actor: TicketActor,
   { limit, offset }: { limit: number; offset: number },
-): { items: TicketDto[]; total: number } {
+): Promise<{ items: TicketDto[]; total: number }> {
   const where = ticketListFilter(actor);
 
   // Newest first; the id breaks ties so paging never repeats or skips a row.
-  const rows = db
+  const rows = await db
     .select()
     .from(tickets)
     .where(where)
     .orderBy(desc(tickets.createdAt), desc(tickets.id))
     .limit(limit)
-    .offset(offset)
-    .all();
+    .offset(offset);
   // COUNT(*) always yields exactly one row.
-  const { total } = db.select({ total: count() }).from(tickets).where(where).get() as {
+  const { total } = (await db.select({ total: count() }).from(tickets).where(where))[0] as {
     total: number;
   };
 
@@ -60,21 +59,20 @@ export function listTickets(
 }
 
 /** The creator is always the actor, the status always OPEN, and nobody is assigned yet. */
-export function createTicket(
+export async function createTicket(
   db: TicketDb,
   actor: TicketActor,
   input: { title: string; description: string },
-): TicketDto {
-  const [row] = db
+): Promise<TicketDto> {
+  const [row] = await db
     .insert(tickets)
     .values({ title: input.title, description: input.description, createdByUserId: actor.id })
-    .returning()
-    .all();
+    .returning();
   return toTicketDto(row as TicketRow);
 }
 
-export function getTicket(db: TicketDb, actor: TicketActor, id: string): TicketDto {
-  return toTicketDto(readableTicket(db, actor, id));
+export async function getTicket(db: TicketDb, actor: TicketActor, id: string): Promise<TicketDto> {
+  return toTicketDto(await readableTicket(db, actor, id));
 }
 
 /**
@@ -82,22 +80,19 @@ export function getTicket(db: TicketDb, actor: TicketActor, id: string): TicketD
  * it (an employee on a ticket that is not assigned to them). Read, check and write happen in one
  * immediate transaction, so the assignee cannot change in between.
  */
-export function updateTicketStatus(
+export async function updateTicketStatus(
   db: AppDb,
   actor: TicketActor,
   id: string,
   status: TicketStatus,
-): TicketDto {
-  return db.transaction(
-    (tx) => {
-      const ticket = readableTicket(tx, actor, id);
-      if (!canUpdateStatus(actor, ticket)) throw new ForbiddenError();
+): Promise<TicketDto> {
+  return await db.transaction(async (tx) => {
+    const ticket = await readableTicket(tx, actor, id);
+    if (!canUpdateStatus(actor, ticket)) throw new ForbiddenError();
 
-      const [row] = tx.update(tickets).set({ status }).where(eq(tickets.id, id)).returning().all();
-      return toTicketDto(row as TicketRow);
-    },
-    { behavior: 'immediate' },
-  );
+    const [row] = await tx.update(tickets).set({ status }).where(eq(tickets.id, id)).returning();
+    return toTicketDto(row as TicketRow);
+  });
 }
 
 /**
@@ -106,19 +101,19 @@ export function updateTicketStatus(
  * Administrator. Every way of failing that gives the same 400, so it does not tell a caller which
  * accounts exist or why one does not qualify.
  */
-export function assignTicket(
+export async function assignTicket(
   db: AppDb,
   actor: TicketActor,
   id: string,
   assignedToUserId: string,
-): TicketDto {
+): Promise<TicketDto> {
   if (!canAssign(actor)) throw new ForbiddenError();
 
-  return db.transaction(
-    (tx) => {
-      readableTicket(tx, actor, id);
+  return await db.transaction(async (tx) => {
+    await readableTicket(tx, actor, id);
 
-      const assignee = tx
+    const assignee = (
+      await tx
         .select({ id: users.id })
         .from(users)
         .where(
@@ -129,17 +124,14 @@ export function assignTicket(
             isNull(users.deletedAt),
           ),
         )
-        .get();
-      if (!assignee) throw new ValidationError({ assignedToUserId: 'NOT_AN_ACTIVE_EMPLOYEE' });
+    )[0];
+    if (!assignee) throw new ValidationError({ assignedToUserId: 'NOT_AN_ACTIVE_EMPLOYEE' });
 
-      const [row] = tx
-        .update(tickets)
-        .set({ assignedToUserId })
-        .where(eq(tickets.id, id))
-        .returning()
-        .all();
-      return toTicketDto(row as TicketRow);
-    },
-    { behavior: 'immediate' },
-  );
+    const [row] = await tx
+      .update(tickets)
+      .set({ assignedToUserId })
+      .where(eq(tickets.id, id))
+      .returning();
+    return toTicketDto(row as TicketRow);
+  });
 }

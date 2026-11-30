@@ -19,15 +19,12 @@ export const dynamic = 'force-dynamic';
 export const POST = defineRoute({
   name: 'auth.logout',
   auth: { stages: AUTH_STAGES },
-  handler: ({ requestId, session, audit }) => {
-    db.transaction(
-      (tx) => {
-        if (revokeSession(tx, session.session.id)) {
-          audit.record(tx, { action: 'AUTH_LOGOUT', outcome: 'SUCCESS', details: {} });
-        }
-      },
-      { behavior: 'immediate' },
-    );
+  handler: async ({ requestId, session, audit }) => {
+    await db.transaction(async (tx) => {
+      if (await revokeSession(tx, session.session.id)) {
+        await audit.record(tx, { action: 'AUTH_LOGOUT', outcome: 'SUCCESS', details: {} });
+      }
+    });
     logEvent('auth.logout', requestId);
 
     const response = new NextResponse(null, {

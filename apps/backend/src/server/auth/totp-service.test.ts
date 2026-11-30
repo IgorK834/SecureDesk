@@ -24,8 +24,8 @@ const clock = new FakeClock(NOW);
 let db: AppDb;
 let userId: string;
 
-function currentUser() {
-  const row = db.select().from(users).where(eq(users.id, userId)).get();
+async function currentUser() {
+  const row = (await db.select().from(users).where(eq(users.id, userId)))[0];
   if (!row) throw new Error('test user missing');
   return row;
 }
@@ -40,17 +40,17 @@ async function codeFor(secret: string): Promise<string> {
   return generate({ secret, epoch: Math.floor(clock.now().getTime() / 1000) });
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   process.env.TOTP_ENCRYPTION_KEY = KEY;
   clock.set(NOW);
   clock.install();
   resetTotpRateLimiterForTests();
-  db = createMigratedDb();
-  userId = insertUser(db);
+  db = await createMigratedDb();
+  userId = await insertUser(db);
 });
 
-afterEach(() => {
-  db.$client.close();
+afterEach(async () => {
+  await db.$client.end();
   clock.uninstall();
   resetTotpRateLimiterForTests();
   delete process.env.TOTP_ENCRYPTION_KEY;
@@ -81,27 +81,27 @@ describe('TOTP secret encryption', () => {
 
 describe('TOTP enrollment and challenge', () => {
   it('enrolls, stores only encrypted material and requires a TOTP challenge after the next login', async () => {
-    const full = createSession(db, userId, 'FULLY_AUTHENTICATED');
-    const { otpauthUri } = beginTotpEnrollment(db, full.session);
+    const full = await createSession(db, userId, 'FULLY_AUTHENTICATED');
+    const { otpauthUri } = await beginTotpEnrollment(db, full.session);
     const secret = secretFrom(otpauthUri);
 
-    expect(currentUser().totpSecretEncrypted).not.toContain(secret);
-    expect(JSON.stringify(currentUser())).not.toContain(secret);
+    expect((await currentUser()).totpSecretEncrypted).not.toContain(secret);
+    expect(JSON.stringify(await currentUser())).not.toContain(secret);
     await confirmTotpEnrollment(db, full.session, await codeFor(secret));
-    expect(currentUser().totpEnabledAt).toStrictEqual(NOW);
+    expect((await currentUser()).totpEnabledAt).toStrictEqual(NOW);
 
     clock.advance(30_000);
-    const restricted = createSession(db, userId, 'TOTP_CHALLENGE');
+    const restricted = await createSession(db, userId, 'TOTP_CHALLENGE');
     const completed = await completeTotpChallenge(db, restricted.session, await codeFor(secret));
 
     expect(completed.session.authStage).toBe('FULLY_AUTHENTICATED');
-    expect(resolveSession(db, restricted.token)).toBeNull();
-    expect(resolveSession(db, completed.token)?.user.id).toBe(userId);
+    expect(await resolveSession(db, restricted.token)).toBeNull();
+    expect((await resolveSession(db, completed.token))?.user.id).toBe(userId);
   });
 
   it('rejects wrong, expired and replayed codes', async () => {
-    const full = createSession(db, userId, 'FULLY_AUTHENTICATED');
-    const secret = secretFrom(beginTotpEnrollment(db, full.session).otpauthUri);
+    const full = await createSession(db, userId, 'FULLY_AUTHENTICATED');
+    const secret = secretFrom((await beginTotpEnrollment(db, full.session)).otpauthUri);
     const firstCode = await codeFor(secret);
 
     await expect(confirmTotpEnrollment(db, full.session, '000000')).rejects.toMatchObject({
@@ -109,7 +109,7 @@ describe('TOTP enrollment and challenge', () => {
     });
     await confirmTotpEnrollment(db, full.session, firstCode);
 
-    const challenge = createSession(db, userId, 'TOTP_CHALLENGE');
+    const challenge = await createSession(db, userId, 'TOTP_CHALLENGE');
     await expect(completeTotpChallenge(db, challenge.session, firstCode)).rejects.toMatchObject({
       code: 'TOTP_INVALID_CODE',
     });
@@ -125,10 +125,10 @@ describe('TOTP enrollment and challenge', () => {
   });
 
   it('rate-limits the sixth wrong challenge code per session in 15 minutes', async () => {
-    const full = createSession(db, userId, 'FULLY_AUTHENTICATED');
-    const secret = secretFrom(beginTotpEnrollment(db, full.session).otpauthUri);
+    const full = await createSession(db, userId, 'FULLY_AUTHENTICATED');
+    const secret = secretFrom((await beginTotpEnrollment(db, full.session)).otpauthUri);
     await confirmTotpEnrollment(db, full.session, await codeFor(secret));
-    const challenge = createSession(db, userId, 'TOTP_CHALLENGE');
+    const challenge = await createSession(db, userId, 'TOTP_CHALLENGE');
 
     for (let attempt = 0; attempt < 5; attempt += 1) {
       await expect(completeTotpChallenge(db, challenge.session, '000000')).rejects.toMatchObject({
@@ -142,19 +142,19 @@ describe('TOTP enrollment and challenge', () => {
   });
 
   it('rejects enrollment state conflicts and inactive accounts', async () => {
-    const full = createSession(db, userId, 'FULLY_AUTHENTICATED');
+    const full = await createSession(db, userId, 'FULLY_AUTHENTICATED');
     await expect(confirmTotpEnrollment(db, full.session, '000000')).rejects.toMatchObject({
       code: 'TOTP_NOT_ENROLLED',
     });
 
-    const secret = secretFrom(beginTotpEnrollment(db, full.session).otpauthUri);
+    const secret = secretFrom((await beginTotpEnrollment(db, full.session)).otpauthUri);
     await confirmTotpEnrollment(db, full.session, await codeFor(secret));
-    expect(() => beginTotpEnrollment(db, full.session)).toThrowError(
+    await expect((async () => await beginTotpEnrollment(db, full.session))()).rejects.toThrowError(
       expect.objectContaining({ code: 'TOTP_ALREADY_ENABLED' }),
     );
 
-    db.update(users).set({ isBlocked: true }).where(eq(users.id, userId)).run();
-    expect(() => beginTotpEnrollment(db, full.session)).toThrowError(
+    await db.update(users).set({ isBlocked: true }).where(eq(users.id, userId));
+    await expect((async () => await beginTotpEnrollment(db, full.session))()).rejects.toThrowError(
       expect.objectContaining({ code: 'AUTH_REQUIRED' }),
     );
   });
@@ -163,12 +163,12 @@ describe('TOTP enrollment and challenge', () => {
 describe('TOTP disable and administrator recovery', () => {
   it('requires the current password and a fresh code to disable TOTP', async () => {
     const password = 'Test password 123!';
-    db.update(users)
+    await db
+      .update(users)
       .set({ passwordHash: await hashPassword(password) })
-      .where(eq(users.id, userId))
-      .run();
-    const full = createSession(db, userId, 'FULLY_AUTHENTICATED');
-    const secret = secretFrom(beginTotpEnrollment(db, full.session).otpauthUri);
+      .where(eq(users.id, userId));
+    const full = await createSession(db, userId, 'FULLY_AUTHENTICATED');
+    const secret = secretFrom((await beginTotpEnrollment(db, full.session)).otpauthUri);
     await confirmTotpEnrollment(db, full.session, await codeFor(secret));
     clock.advance(30_000);
 
@@ -178,7 +178,7 @@ describe('TOTP disable and administrator recovery', () => {
       code: 'CURRENT_PASSWORD_INCORRECT',
     });
     await disableTotp(db, full.session, password, await codeFor(secret));
-    expect(currentUser()).toMatchObject({
+    expect(await currentUser()).toMatchObject({
       totpSecretEncrypted: null,
       totpEnabledAt: null,
       totpLastUsedStep: null,
@@ -186,20 +186,16 @@ describe('TOTP disable and administrator recovery', () => {
   });
 
   it('clears TOTP and revokes all sessions on administrator recovery', async () => {
-    const full = createSession(db, userId, 'FULLY_AUTHENTICATED');
-    const secret = secretFrom(beginTotpEnrollment(db, full.session).otpauthUri);
+    const full = await createSession(db, userId, 'FULLY_AUTHENTICATED');
+    const secret = secretFrom((await beginTotpEnrollment(db, full.session)).otpauthUri);
     await confirmTotpEnrollment(db, full.session, await codeFor(secret));
 
-    resetTotpForUser(db, userId);
+    await resetTotpForUser(db, userId);
 
-    expect(currentUser().totpSecretEncrypted).toBeNull();
-    expect(
-      db
-        .select()
-        .from(sessions)
-        .all()
-        .every((session) => session.revokedAt !== null),
-    ).toBe(true);
+    expect((await currentUser()).totpSecretEncrypted).toBeNull();
+    expect((await db.select().from(sessions)).every((session) => session.revokedAt !== null)).toBe(
+      true,
+    );
   });
 
   it('does not allow the test-only rate-limit reset in production', () => {

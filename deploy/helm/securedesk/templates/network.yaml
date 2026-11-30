@@ -30,7 +30,6 @@ spec:
               app.kubernetes.io/instance: {{ .Release.Name }}
               app.kubernetes.io/component: frontend
       ports: [{ protocol: TCP, port: 3000 }]
-  {{- if or .Values.postgresql.enabled .Values.redis.enabled }}
   egress:
     - to:
         - podSelector:
@@ -38,6 +37,12 @@ spec:
               app.kubernetes.io/instance: {{ .Release.Name }}
               app.kubernetes.io/component: postgresql
       ports: [{ protocol: TCP, port: 5432 }]
+    {{- with .Values.externalPostgresCidr }}
+    - to:
+        - ipBlock:
+            cidr: {{ . | quote }}
+      ports: [{ protocol: TCP, port: 5432 }]
+    {{- end }}
     - to:
         - podSelector:
             matchLabels:
@@ -52,9 +57,6 @@ spec:
             matchLabels:
               k8s-app: kube-dns
       ports: [{ protocol: UDP, port: 53 }, { protocol: TCP, port: 53 }]
-  {{- else }}
-  egress: []
-  {{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

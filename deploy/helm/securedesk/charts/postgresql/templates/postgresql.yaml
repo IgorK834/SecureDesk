@@ -1,4 +1,12 @@
 apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-postgresql-init
+data:
+  init.sh: |
+{{ .Files.Get "files/init.sh" | indent 4 }}
+---
+apiVersion: v1
 kind: Service
 metadata:
   name: {{ .Release.Name }}-postgresql
@@ -52,6 +60,9 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.existingSecret }}
                   key: POSTGRES_PASSWORD
+          envFrom:
+            - secretRef:
+                name: {{ .Values.existingSecret }}
           ports:
             - name: postgres
               containerPort: 5432
@@ -64,11 +75,19 @@ spec:
               mountPath: /var/run/postgresql
             - name: tmp
               mountPath: /tmp
+            - name: init
+              mountPath: /docker-entrypoint-initdb.d/01-roles.sh
+              subPath: init.sh
+              readOnly: true
       volumes:
         - name: socket
           emptyDir: {}
         - name: tmp
           emptyDir: {}
+        - name: init
+          configMap:
+            name: {{ .Release.Name }}-postgresql-init
+            defaultMode: 292
   volumeClaimTemplates:
     - metadata: { name: data }
       spec:

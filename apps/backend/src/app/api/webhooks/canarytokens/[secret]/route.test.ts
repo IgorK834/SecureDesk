@@ -33,12 +33,12 @@ const fixture = {
   additional_data: { new_field: 'extra provider data', secret: 'payload-only-value' },
 };
 setUpSharedTestDb();
-beforeEach(() => {
+beforeEach(async () => {
   start += 10 * 60_000;
   clock.set(new Date(start));
   clock.install();
   vi.stubEnv('CANARYTOKENS_WEBHOOK_SECRET', pathKey);
-  db.transaction(seedHoneytokens);
+  await db.transaction(seedHoneytokens);
   outbound.mockClear();
   logger.mockClear();
   vi.spyOn(console, 'info').mockImplementation(logger);
@@ -78,8 +78,8 @@ it('SEC-94 records one critical event and receipt, suppresses replays and never 
   const responses = await Promise.all([post(), post()]);
   expect(responses.map(({ status }) => status)).toEqual([204, 204]);
   expect(await responses[0]!.text()).toBe('');
-  const audit = db.select().from(auditLog).all();
-  const events = db.select().from(securityEvents).all();
+  const audit = await db.select().from(auditLog);
+  const events = await db.select().from(securityEvents);
   expect(audit).toHaveLength(1);
   expect(audit[0]).toMatchObject({
     action: 'HONEYTOKEN_ALERT_RECEIVED',
@@ -99,17 +99,13 @@ it('SEC-94 records one critical event and receipt, suppresses replays and never 
     source: 'CANARYTOKENS_WEBHOOK',
     trapKind: 'ACCOUNT_TRAP',
   });
-  const trap = db
-    .select()
-    .from(honeytokens)
-    .all()
-    .find((item) => item.id === ACCOUNT_TRAP_ID);
+  const trap = (await db.select().from(honeytokens)).find((item) => item.id === ACCOUNT_TRAP_ID);
   expect(trap).toMatchObject({ triggerCount: 1, lastTriggeredAt: clock.now() });
   const storage = JSON.stringify({
     audit,
     events,
     logs: logger.mock.calls,
-    receipts: db.select().from(canaryWebhookReceipts).all(),
+    receipts: await db.select().from(canaryWebhookReceipts),
   });
   for (const sensitive of [
     pathKey,
@@ -125,11 +121,11 @@ it('SEC-94 records one critical event and receipt, suppresses replays and never 
 
   clock.advance(5 * 60_000 - 1);
   expect((await post()).status).toBe(204);
-  expect(db.select().from(auditLog).all()).toHaveLength(1);
+  expect(await db.select().from(auditLog)).toHaveLength(1);
   clock.advance(1);
   expect((await post()).status).toBe(204);
-  expect(db.select().from(auditLog).all()).toHaveLength(2);
-  expect(db.select().from(canaryWebhookReceipts).all()).toHaveLength(1);
+  expect(await db.select().from(auditLog)).toHaveLength(2);
+  expect(await db.select().from(canaryWebhookReceipts)).toHaveLength(1);
 });
 
 it('SEC-94 refuses bad secrets before parsing and rejects non-JSON, invalid and oversized envelopes', async () => {
@@ -149,7 +145,7 @@ it('SEC-94 refuses bad secrets before parsing and rejects non-JSON, invalid and 
   ).toBe(404);
   vi.stubEnv('CANARYTOKENS_WEBHOOK_SECRET', '');
   expect((await post()).status).toBe(404);
-  expect(db.select().from(auditLog).all()).toEqual([]);
+  expect(await db.select().from(auditLog)).toEqual([]);
   expect(JSON.stringify(logger.mock.calls)).not.toContain(pathKey);
 });
 
@@ -163,6 +159,6 @@ it('SEC-94 acknowledges the provider setup probe and limits authenticated reques
   const refused = await post({ body: 'unread', contentType: 'text/plain' });
   expect(refused.status).toBe(429);
   expect(refused.headers.get('retry-after')).toBe('60');
-  expect(db.select().from(auditLog).all()).toEqual([]);
-  expect(db.select().from(securityEvents).all()).toEqual([]);
+  expect(await db.select().from(auditLog)).toEqual([]);
+  expect(await db.select().from(securityEvents)).toEqual([]);
 });

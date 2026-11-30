@@ -1,3 +1,4 @@
+import { createTestDb as createDb } from '../../../../../tests/helpers/postgres';
 import {
   chmodSync,
   mkdtempSync,
@@ -12,8 +13,7 @@ import { dirname, join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createMigratedDb } from '../db/__fixtures__/test-db';
-import { createDb, type AppDb } from '../db/connection';
-import { runMigrations } from '../db/migrate';
+import { type AppDb } from '../db/connection';
 import { auditLog } from '../db/schema';
 import { assertAuditAnchorConfig, auditAnchorPath, readAuditAnchor } from './anchor';
 import { appendAuditEntry } from './append';
@@ -34,20 +34,19 @@ describe('audit verification with a disposable database and anchor', () => {
   let db: AppDb;
   let anchor: string;
 
-  function append() {
-    return appendAuditEntry(db, entry, time);
+  async function append() {
+    return await appendAuditEntry(db, entry, time);
   }
 
-  beforeEach(() => {
+  beforeEach(async () => {
     folder = mkdtempSync(join(tmpdir(), 'securedesk-audit-verify-'));
     anchor = join(folder, 'evidence', 'head-anchor.json');
     vi.stubEnv('AUDIT_ANCHOR_PATH', anchor);
-    db = createDb(join(folder, 'audit.sqlite'));
-    runMigrations(db);
+    db = await createDb(join(folder, 'audit.sqlite'));
   });
 
-  afterEach(() => {
-    db.$client.close();
+  afterEach(async () => {
+    await db.$client.end();
     rmSync(folder, { recursive: true, force: true });
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
@@ -61,8 +60,8 @@ describe('audit verification with a disposable database and anchor', () => {
       headHash: null,
       warnings: [],
     });
-    append();
-    const head = append();
+    await append();
+    const head = await append();
     await expect(verifyAuditChain(db, { batchSize: 1 })).resolves.toMatchObject({
       status: 'INTACT',
       checkedEntries: 2,
@@ -74,12 +73,13 @@ describe('audit verification with a disposable database and anchor', () => {
   });
 
   it('SEC-83 locates a changed field', async () => {
-    const row = append();
-    append();
-    db.$client.exec('DROP TRIGGER audit_log_no_update');
-    db.$client
-      .prepare('UPDATE audit_log SET description = ? WHERE seq = ?')
-      .run('Changed', row.seq);
+    const row = await append();
+    await append();
+    await db.$client.query('ALTER TABLE audit_log DISABLE TRIGGER audit_log_no_update_or_delete');
+    await db.$client.query('UPDATE audit_log SET description = $1 WHERE seq = $2', [
+      'Changed',
+      row.seq,
+    ]);
     await expect(verifyAuditChain(db)).resolves.toMatchObject({
       status: 'TAMPERED',
       checkedEntries: 2,
@@ -88,11 +88,11 @@ describe('audit verification with a disposable database and anchor', () => {
   });
 
   it('SEC-84 identifies the first entry after a missing middle row', async () => {
-    append();
-    const middle = append();
-    const last = append();
-    db.$client.exec('DROP TRIGGER audit_log_no_delete');
-    db.$client.prepare('DELETE FROM audit_log WHERE seq = ?').run(middle.seq);
+    await append();
+    const middle = await append();
+    const last = await append();
+    await db.$client.query('ALTER TABLE audit_log DISABLE TRIGGER audit_log_no_update_or_delete');
+    await db.$client.query('DELETE FROM audit_log WHERE seq = $1', [middle.seq]);
     await expect(verifyAuditChain(db)).resolves.toMatchObject({
       status: 'TAMPERED',
       checkedEntries: 2,
@@ -101,12 +101,13 @@ describe('audit verification with a disposable database and anchor', () => {
   });
 
   it('detects malformed hashes, a wrong genesis and a broken predecessor in order', async () => {
-    for (let n = 0; n < 3; n++) append();
-    db.$client.exec('DROP TRIGGER audit_log_no_update');
-    const changePrevious = db.$client.prepare('UPDATE audit_log SET prev_hash = ? WHERE seq = ?');
-    changePrevious.run('1'.repeat(64), 1);
-    changePrevious.run('2'.repeat(64), 2);
-    changePrevious.run('z'.repeat(64), 3);
+    for (let n = 0; n < 3; n++) await append();
+    await db.$client.query('ALTER TABLE audit_log DISABLE TRIGGER audit_log_no_update_or_delete');
+    const changePrevious = (hash: string, seq: number) =>
+      db.$client.query('UPDATE audit_log SET prev_hash = $1 WHERE seq = $2', [hash, seq]);
+    await changePrevious('1'.repeat(64), 1);
+    await changePrevious('2'.repeat(64), 2);
+    await changePrevious('z'.repeat(64), 3);
     const result = await verifyAuditChain(db);
     expect(result).toMatchObject({
       status: 'TAMPERED',
@@ -119,9 +120,9 @@ describe('audit verification with a disposable database and anchor', () => {
   });
 
   it('bounds the problems list and retains the first problem and a head mismatch', async () => {
-    for (let n = 0; n < 23; n++) append();
-    db.$client.exec('DROP TRIGGER audit_log_no_update');
-    db.$client.prepare('UPDATE audit_log SET description = ?').run('Changed');
+    for (let n = 0; n < 23; n++) await append();
+    await db.$client.query('ALTER TABLE audit_log DISABLE TRIGGER audit_log_no_update_or_delete');
+    await db.$client.query('UPDATE audit_log SET description = $1', ['Changed']);
     writeFileSync(anchor, 'invalid anchor');
     const result = await verifyAuditChain(db, { batchSize: 3 });
     expect(result).toMatchObject({
@@ -135,16 +136,16 @@ describe('audit verification with a disposable database and anchor', () => {
   });
 
   it('refuses concurrent work and verifies the head selected at the start', async () => {
-    const otherConnection = createDb(db.$client.name);
+    const otherConnection = await createDb(join(folder, 'audit.sqlite'));
     try {
-      append();
-      const head = append();
+      await append();
+      const head = await append();
       const running = verifyAuditChain(db, { batchSize: 1 });
       await expect(verifyAuditChain(otherConnection)).rejects.toMatchObject({
         status: 409,
         code: 'VERIFICATION_IN_PROGRESS',
       });
-      append();
+      await append();
       await expect(running).resolves.toMatchObject({
         status: 'INTACT',
         headSeq: head.seq,
@@ -154,17 +155,17 @@ describe('audit verification with a disposable database and anchor', () => {
       await expect(verifyAuditChain(db)).resolves.toMatchObject({ checkedEntries: 3 });
       await expect(verifyAuditChain(db, { batchSize: 0 })).rejects.toThrow(RangeError);
     } finally {
-      otherConnection.$client.close();
+      await otherConnection.$client.end();
     }
   });
 
   it('SEC-85 detects tail truncation and preserves the anchor after another append', async () => {
-    append();
-    append();
-    const last = append();
+    await append();
+    await append();
+    const last = await append();
     const before = readFileSync(anchor, 'utf8');
-    db.$client.exec('DROP TRIGGER audit_log_no_delete');
-    db.$client.prepare('DELETE FROM audit_log WHERE seq >= ?').run(2);
+    await db.$client.query('ALTER TABLE audit_log DISABLE TRIGGER audit_log_no_update_or_delete');
+    await db.$client.query('DELETE FROM audit_log WHERE seq >= $1', [2]);
     await expect(verifyAuditChain(db)).resolves.toMatchObject({
       status: 'TAMPERED',
       headSeq: 1,
@@ -172,24 +173,24 @@ describe('audit verification with a disposable database and anchor', () => {
       firstProblem: { seq: last.seq, id: null, kind: 'HEAD_MISMATCH' },
     });
     const warning = vi.spyOn(console, 'info').mockImplementation(() => undefined);
-    append();
+    await append();
     expect(readFileSync(anchor, 'utf8')).toBe(before);
     expect(warning).toHaveBeenCalledWith(expect.stringContaining('audit.anchor.write_failed'));
   });
 
   it('SEC-86 detects a modified synthetic chain even when its row hashes agree', async () => {
-    append();
-    const last = append();
-    const rows = db.select().from(auditLog).orderBy(auditLog.seq).all();
-    db.$client.exec('DROP TRIGGER audit_log_no_update');
-    const update = db.$client.prepare(
-      'UPDATE audit_log SET description = ?, prev_hash = ?, entry_hash = ? WHERE seq = ?',
-    );
+    await append();
+    const last = await append();
+    const rows = await db.select().from(auditLog).orderBy(auditLog.seq);
+    await db.$client.query('ALTER TABLE audit_log DISABLE TRIGGER audit_log_no_update_or_delete');
     let previous = GENESIS_HASH;
     for (const row of rows) {
       row.description = row.seq === 1 ? 'Changed fixture' : row.description;
       const hash = computeEntryHash(previous, canonicalize(row));
-      update.run(row.description, previous, hash, row.seq);
+      await db.$client.query(
+        'UPDATE audit_log SET description = $1, prev_hash = $2, entry_hash = $3 WHERE seq = $4',
+        [row.description, previous, hash, row.seq],
+      );
       previous = hash;
     }
     await expect(verifyAuditChain(db)).resolves.toMatchObject({
@@ -201,9 +202,9 @@ describe('audit verification with a disposable database and anchor', () => {
   });
 
   it('accepts an older matching anchor and reports a missing anchor as a warning', async () => {
-    append();
+    await append();
     const older = readFileSync(anchor);
-    append();
+    await append();
     writeFileSync(anchor, older);
     await expect(verifyAuditChain(db)).resolves.toMatchObject({
       status: 'INTACT',
@@ -218,21 +219,23 @@ describe('audit verification with a disposable database and anchor', () => {
     });
   });
 
-  it('writes private head metadata only, and only after the outer transaction commits', () => {
-    expect(() =>
-      db.transaction((tx) => {
-        appendAuditEntry(tx, entry, time);
-        expect(readAuditAnchor(db.$client.name)).toEqual({ status: 'MISSING' });
-        throw new Error('outer rollback');
-      }),
-    ).toThrow('outer rollback');
-    expect(readAuditAnchor(db.$client.name)).toEqual({ status: 'MISSING' });
-    const row = db.transaction((tx) =>
-      tx.transaction((nested) => {
-        const saved = appendAuditEntry(nested, entry, time);
-        expect(readAuditAnchor(db.$client.name)).toEqual({ status: 'MISSING' });
-        return saved;
-      }),
+  it('writes private head metadata only, and only after the outer transaction commits', async () => {
+    await expect(
+      (async () =>
+        await db.transaction(async (tx) => {
+          await appendAuditEntry(tx, entry, time);
+          expect(readAuditAnchor(join(folder, 'audit.sqlite'))).toEqual({ status: 'MISSING' });
+          throw new Error('outer rollback');
+        }))(),
+    ).rejects.toThrow('outer rollback');
+    expect(readAuditAnchor(join(folder, 'audit.sqlite'))).toEqual({ status: 'MISSING' });
+    const row = await db.transaction(
+      async (tx) =>
+        await tx.transaction(async (nested) => {
+          const saved = await appendAuditEntry(nested, entry, time);
+          expect(readAuditAnchor(join(folder, 'audit.sqlite'))).toEqual({ status: 'MISSING' });
+          return saved;
+        }),
     );
     expect(JSON.parse(readFileSync(anchor, 'utf8'))).toEqual({
       seq: row.seq,
@@ -241,31 +244,34 @@ describe('audit verification with a disposable database and anchor', () => {
     });
     expect(statSync(anchor).mode & 0o777).toBe(0o600);
     expect(statSync(dirname(anchor)).mode & 0o777).toBe(0o700);
-    db.transaction((tx) => {
-      expect(() =>
-        tx.transaction((nested) => {
-          appendAuditEntry(nested, entry, time);
-          throw new Error('savepoint rollback');
-        }),
-      ).toThrow('savepoint rollback');
+    await db.transaction(async (tx) => {
+      await expect(
+        (async () =>
+          await tx.transaction(async (nested) => {
+            await appendAuditEntry(nested, entry, time);
+            throw new Error('savepoint rollback');
+          }))(),
+      ).rejects.toThrow('savepoint rollback');
     });
-    expect(readAuditAnchor(db.$client.name)).toMatchObject({
+    expect(readAuditAnchor(join(folder, 'audit.sqlite'))).toMatchObject({
       status: 'PRESENT',
       anchor: { seq: row.seq, hash: row.entryHash },
     });
-    expect(db.select().from(auditLog).all()).toHaveLength(1);
+    expect(await db.select().from(auditLog)).toHaveLength(1);
   });
 
-  it('refuses served paths, symlinks, the database itself and an insecure directory', () => {
+  it('refuses served paths, symlinks, the database itself and an insecure directory', async () => {
     for (const directory of ['public', 'frontend']) {
       vi.stubEnv('AUDIT_ANCHOR_PATH', join(folder, directory, 'head-anchor.json'));
       expect(assertAuditAnchorConfig).toThrow(/outside public and frontend/);
     }
-    vi.stubEnv('AUDIT_ANCHOR_PATH', db.$client.name);
-    expect(() => auditAnchorPath(db.$client.name)).toThrow(/separate from the database/);
-    expect(readAuditAnchor(db.$client.name)).toEqual({ status: 'INVALID' });
+    vi.stubEnv('AUDIT_ANCHOR_PATH', join(folder, 'audit.sqlite'));
+    expect(() => auditAnchorPath(join(folder, 'audit.sqlite'))).toThrow(
+      /separate from the database/,
+    );
+    expect(readAuditAnchor(join(folder, 'audit.sqlite'))).toEqual({ status: 'INVALID' });
     vi.stubEnv('AUDIT_ANCHOR_PATH', anchor);
-    append();
+    await append();
     const alias = join(folder, 'link.json');
     symlinkSync(anchor, alias);
     vi.stubEnv('AUDIT_ANCHOR_PATH', alias);
@@ -273,8 +279,8 @@ describe('audit verification with a disposable database and anchor', () => {
     chmodSync(dirname(anchor), 0o755);
     const warning = vi.spyOn(console, 'info').mockImplementation(() => undefined);
     vi.stubEnv('AUDIT_ANCHOR_PATH', anchor);
-    append();
-    expect(readAuditAnchor(db.$client.name)).toMatchObject({
+    await append();
+    expect(readAuditAnchor(join(folder, 'audit.sqlite'))).toMatchObject({
       status: 'PRESENT',
       anchor: { seq: 1 },
     });
@@ -283,47 +289,26 @@ describe('audit verification with a disposable database and anchor', () => {
 });
 
 it('verifies 100,000 entries within 10 seconds and yields within 50 ms', async () => {
-  const db = createMigratedDb();
+  const db = await createMigratedDb();
   try {
-    const { details, entryHash, prevHash, ...sample } = appendAuditEntry(db, entry, time);
+    const { details, entryHash, ...sample } = await appendAuditEntry(db, entry, time);
     let hash = entryHash;
-    const insert = db
-      .insert(auditLog)
-      .values({
+    let batch: (typeof auditLog.$inferInsert)[] = [];
+    for (let seq = 2; seq <= 100_000; seq++) {
+      const row = {
         ...sample,
-        seq: 1,
-        id: '',
+        seq,
+        id: '00000000-0000-4000-8000-' + seq.toString(16).padStart(12, '0'),
         details,
-        entryHash: '',
-        prevHash,
-      })
-      .toSQL();
-    const statement = db.$client.prepare(insert.sql);
-    db.$client.transaction(() => {
-      for (let seq = 2; seq <= 100_000; seq++) {
-        const row = { ...sample, seq, id: 'fixture-' + seq, details };
-        const next = computeEntryHash(hash, canonicalize(row));
-        statement.run(
-          row.seq,
-          row.id,
-          row.occurredAt,
-          row.actorType,
-          row.actorUserId,
-          row.actorLogin,
-          row.subjectLogin,
-          row.subjectRef,
-          row.ip,
-          row.action,
-          row.description,
-          row.outcome,
-          row.details,
-          row.requestId,
-          hash,
-          next,
-        );
-        hash = next;
+      };
+      const next = computeEntryHash(hash, canonicalize(row));
+      batch.push({ ...row, prevHash: hash, entryHash: next });
+      hash = next;
+      if (batch.length === 1000 || seq === 100_000) {
+        await db.insert(auditLog).overridingSystemValue().values(batch);
+        batch = [];
       }
-    })();
+    }
 
     let lastYield = performance.now();
     let cpuAtYield = process.threadCpuUsage();
@@ -351,6 +336,6 @@ it('verifies 100,000 entries within 10 seconds and yields within 50 ms', async (
     // Parallel test workers can deschedule this thread between two callbacks.
     expect(longestCpuSlice).toBeLessThanOrEqual(50);
   } finally {
-    db.$client.close();
+    await db.$client.end();
   }
 }, 20_000);

@@ -13,19 +13,25 @@ import { insertUser } from './test-db';
  * (ADMIN, manager1-2, employee1-2, guest1-2) with a placeholder hash. Returns the user ids by
  * login. These accounts cannot log in; tests open sessions for them with `signInAs`.
  */
-export function seedWorld(db: AppDb): Record<string, string> {
-  db.transaction((tx) => seedRbac(tx));
+export async function seedWorld(db: AppDb): Promise<Record<string, string>> {
+  await db.transaction(async (tx) => await seedRbac(tx));
   return Object.fromEntries(
-    SEED_USERS.map(({ login, firstName, lastName, roleId }) => [
-      login,
-      insertUser(db, { login, firstName, lastName, roleId }),
-    ]),
+    await Promise.all(
+      SEED_USERS.map(
+        async ({ login, firstName, lastName, roleId }) =>
+          [login, await insertUser(db, { login, firstName, lastName, roleId })] as const,
+      ),
+    ),
   );
 }
 
 /** Opens a session and returns the two browser values needed by the API test client. */
-export function signInAs(db: AppDb, userId: string, stage: AuthStage = 'FULLY_AUTHENTICATED') {
-  const created = createSession(db, userId, stage);
+export async function signInAs(
+  db: AppDb,
+  userId: string,
+  stage: AuthStage = 'FULLY_AUTHENTICATED',
+) {
+  const created = await createSession(db, userId, stage);
   return {
     token: created.token,
     csrfToken: csrfTokenForSession(created.session.id),

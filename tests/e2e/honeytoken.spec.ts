@@ -1,25 +1,14 @@
-import Database from 'better-sqlite3';
+import { withE2eDatabase } from './database';
 import path from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
-import {
-  E2E_DATABASE_PATH,
-  MODULE_2_EVIDENCE_DIR,
-  credentials,
-  login,
-  submitLogin,
-} from './helpers';
+import { MODULE_2_EVIDENCE_DIR, credentials, login, submitLogin } from './helpers';
 
-function clearHoneytokenEvidence(): void {
-  const database = new Database(E2E_DATABASE_PATH);
-  try {
-    database.transaction(() => {
-      database.prepare('DELETE FROM security_events').run();
-      database.prepare('DELETE FROM login_attempts').run();
-      database.prepare('UPDATE honeytokens SET last_triggered_at = NULL, trigger_count = 0').run();
-    })();
-  } finally {
-    database.close();
-  }
+async function clearHoneytokenEvidence(): Promise<void> {
+  await withE2eDatabase((client) =>
+    client.query(
+      'DELETE FROM security_events; DELETE FROM login_attempts; UPDATE honeytokens SET last_triggered_at = NULL, trigger_count = 0',
+    ),
+  );
 }
 
 async function addHermeticNote(page: Page): Promise<void> {
@@ -39,7 +28,7 @@ test('SEC-51/SEC-53: account and AWS-decoy honeytokens create visible critical e
   browser,
   page,
 }) => {
-  clearHoneytokenEvidence();
+  await clearHoneytokenEvidence();
 
   const trapContext = await browser.newContext();
   const trapPage = await trapContext.newPage();

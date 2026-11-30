@@ -3,13 +3,17 @@ import { defineConfig, devices } from '@playwright/test';
 
 const root = path.resolve(import.meta.dirname);
 const isolatedRun = process.env.SECUREDESK_E2E_DIR;
-const databasePath = path.resolve(isolatedRun ?? path.join(root, 'data'), 'securedesk.e2e.sqlite');
+const runtimeDir = path.resolve(isolatedRun ?? path.join(root, '.local', 'e2e'));
+const alertFile = path.join(runtimeDir, 'alerts', 'security-alerts.jsonl');
+process.env.ALERT_FILE_PATH = alertFile;
+if (process.env.DATABASE_TEST_TEMPLATE !== 'securedesk_template') {
+  throw new Error('Start Playwright with the PostgreSQL test runner.');
+}
 const commonEnv = {
   ...process.env,
   APP_ORIGIN: 'http://localhost:4200',
-  E2E_DATABASE_PATH: databasePath,
-  AUDIT_ANCHOR_PATH: '',
-  ALERT_FILE_PATH: '',
+  AUDIT_ANCHOR_PATH: process.env.DATABASE_TEST_ANCHOR_PATH ?? '',
+  ALERT_FILE_PATH: alertFile,
   LOKI_PUSH_URL: '',
   CANARYTOKENS_WEBHOOK_SECRET: '',
   CSRF_SECRET: 'e2e-only-csrf-secret-with-at-least-32-bytes',

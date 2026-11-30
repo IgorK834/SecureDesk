@@ -22,11 +22,11 @@ setUpSharedTestDb();
 const fakeClock = new FakeClock(T0);
 let userId: string;
 
-beforeEach(() => {
+beforeEach(async () => {
   fakeClock.set(T0);
   fakeClock.install();
-  db.transaction((tx) => seedRbac(tx));
-  userId = insertUser(db, { login: 'employee1', firstName: 'Jan', lastName: 'Kowalski' });
+  await db.transaction(async (tx) => await seedRbac(tx));
+  userId = await insertUser(db, { login: 'employee1', firstName: 'Jan', lastName: 'Kowalski' });
   vi.spyOn(console, 'info').mockImplementation(() => undefined);
 });
 
@@ -42,11 +42,12 @@ const me = (token?: string) =>
     }),
   );
 
-const open = (stage: AuthStage = 'FULLY_AUTHENTICATED') => createSession(db, userId, stage);
+const open = async (stage: AuthStage = 'FULLY_AUTHENTICATED') =>
+  await createSession(db, userId, stage);
 
 describe('GET /api/auth/me: signed in', () => {
   it('returns the profile, the stage, the password-change flag, the role’s permissions and the password policy', async () => {
-    const { token } = open();
+    const { token } = await open();
 
     const response = await me(token);
 
@@ -70,7 +71,7 @@ describe('GET /api/auth/me: signed in', () => {
   });
 
   it('never exposes a hash, a token or another internal field', async () => {
-    const { token } = open();
+    const { token } = await open();
 
     const text = await (await me(token)).text();
 
@@ -84,8 +85,8 @@ describe('GET /api/auth/me: signed in', () => {
     ['INITIAL_PASSWORD_CHANGE', true],
     ['PASSWORD_EXPIRED', false],
   ])('answers a %s session instead of refusing it', async (stage, mustChangePassword) => {
-    const { token } = open(stage);
-    db.update(users).set({ mustChangePassword }).run();
+    const { token } = await open(stage);
+    await db.update(users).set({ mustChangePassword });
 
     const response = await me(token);
 
@@ -99,16 +100,14 @@ describe('GET /api/auth/me: signed in', () => {
   it.each<AuthStage>(['INITIAL_PASSWORD_CHANGE', 'PASSWORD_EXPIRED', 'FULLY_AUTHENTICATED'])(
     'tells a %s session the current password policy, and nothing else from the security settings',
     async (stage) => {
-      db.insert(securitySettings)
-        .values({
-          id: 1,
-          minPasswordLength: 16,
-          rejectPersonalDataInPassword: true,
-          passwordMaxAgeDays: 90,
-          sessionIdleTimeoutMinutes: 5,
-        })
-        .run();
-      const { token } = open(stage);
+      await db.insert(securitySettings).values({
+        id: 1,
+        minPasswordLength: 16,
+        rejectPersonalDataInPassword: true,
+        passwordMaxAgeDays: 90,
+        sessionIdleTimeoutMinutes: 5,
+      });
+      const { token } = await open(stage);
 
       const body = (await (await me(token)).json()) as Record<string, unknown>;
 
@@ -121,13 +120,13 @@ describe('GET /api/auth/me: signed in', () => {
   );
 
   it('follows a change of the settings on the very next call', async () => {
-    const { token } = open();
-    db.insert(securitySettings).values({ id: 1, minPasswordLength: 14 }).run();
+    const { token } = await open();
+    await db.insert(securitySettings).values({ id: 1, minPasswordLength: 14 });
     const before = (await (await me(token)).json()) as {
       passwordPolicy: { minPasswordLength: number };
     };
 
-    db.update(securitySettings).set({ minPasswordLength: 20 }).run();
+    await db.update(securitySettings).set({ minPasswordLength: 20 });
     const after = (await (await me(token)).json()) as {
       passwordPolicy: { minPasswordLength: number };
     };
@@ -139,12 +138,12 @@ describe('GET /api/auth/me: signed in', () => {
   });
 
   it('counts as activity and so keeps an idle session alive', async () => {
-    const { token, session } = open();
+    const { token, session } = await open();
     fakeClock.advance(10 * MINUTE_MS);
 
     await me(token);
 
-    const row = db.select().from(sessions).where(eq(sessions.id, session.id)).get();
+    const row = (await db.select().from(sessions).where(eq(sessions.id, session.id)))[0];
     expect(row?.lastActivityAt).toStrictEqual(new Date(T0.getTime() + 10 * MINUTE_MS));
   });
 });
@@ -169,22 +168,22 @@ describe('GET /api/auth/me: not signed in', () => {
   });
 
   it('answers 401 AUTH_REQUIRED for a revoked token', async () => {
-    const { token, session } = open();
-    revokeSession(db, session.id);
+    const { token, session } = await open();
+    await revokeSession(db, session.id);
 
     await expectNotSignedIn(await me(token));
   });
 
   it('answers 401 AUTH_REQUIRED after 15 minutes of inactivity (SEC-22)', async () => {
-    const { token } = open();
+    const { token } = await open();
     fakeClock.advance(15 * MINUTE_MS);
 
     await expectNotSignedIn(await me(token));
   });
 
   it('gives every one of these refusals a byte-identical response, so the reason is not revealed', async () => {
-    const revoked = open();
-    revokeSession(db, revoked.session.id);
+    const revoked = await open();
+    await revokeSession(db, revoked.session.id);
 
     const texts = await Promise.all(
       [undefined, 'not-a-token', 'A'.repeat(43), revoked.token].map(async (token) =>
@@ -198,7 +197,7 @@ describe('GET /api/auth/me: not signed in', () => {
 
 describe('GET /api/auth/me: logging', () => {
   it('writes no token to the log, and only an event name and a request id on a refusal', async () => {
-    const { token } = open();
+    const { token } = await open();
     const output = captureOutput();
 
     await me(token);

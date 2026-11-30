@@ -17,8 +17,8 @@ export const GET = defineRoute({
   name: 'admin.users.list',
   auth: { stages: ['FULLY_AUTHENTICATED'], permission: PERMISSIONS.USERS_READ },
   query: ListUsersQuery,
-  handler: ({ query }) => {
-    const { items, total } = listUsers(db, query);
+  handler: async ({ query }) => {
+    const { items, total } = await listUsers(db, query);
     return noStoreJson({ items, page: query.page, pageSize: query.pageSize, total });
   },
 });

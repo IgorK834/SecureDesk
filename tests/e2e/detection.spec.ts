@@ -1,14 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
-import {
-  closeTemporaryPassword,
-  createEmployee,
-  credentials,
-  E2E_DATABASE_PATH,
-  login,
-  submitLogin,
-} from './helpers';
+import { closeTemporaryPassword, createEmployee, credentials, login, submitLogin } from './helpers';
 import { captureText } from './module3-evidence';
 
 test('SEC-88 SEC-90 SEC-91 shows both alerts, links the audit range and restores the critical count on acknowledgement', async ({
@@ -49,7 +42,7 @@ test('SEC-88 SEC-90 SEC-91 shows both alerts, links the audit range and restores
     }
     await login(signIn, criticalAccount);
 
-    const alertFile = path.join(path.dirname(E2E_DATABASE_PATH), 'alerts', 'security-alerts.jsonl');
+    const alertFile = process.env.ALERT_FILE_PATH!;
     let alerts: { line: string; ruleId: string; subject: string | null; alertId: string }[] = [];
     await expect
       .poll(async () => {

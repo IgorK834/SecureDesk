@@ -13,5 +13,6 @@ export const GET = defineRoute({
   name: 'tickets.get',
   auth: { stages: ['FULLY_AUTHENTICATED'], permission: READ_TICKETS },
   params: TicketParams,
-  handler: ({ session, params }) => noStoreJson(getTicket(db, ticketActor(session), params.id)),
+  handler: async ({ session, params }) =>
+    noStoreJson(await getTicket(db, ticketActor(session), params.id)),
 });

@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { openConnection } from './connection';
+import { openLegacySqliteConnection as openConnection } from './migrate';
 import { runMigrations } from './migrate';
 
 const FIXTURE_MIGRATIONS = path.join(__dirname, '__fixtures__', 'migrations');

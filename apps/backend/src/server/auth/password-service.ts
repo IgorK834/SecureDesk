@@ -99,7 +99,7 @@ async function withPasswordRefusalAudit<T>(
   } catch (error) {
     const details = error instanceof ApiError ? passwordRefusal(error) : undefined;
     if (details)
-      audit.record(
+      await audit.record(
         db,
         {
           action: 'PASSWORD_CHANGE_FAILED',
@@ -113,20 +113,23 @@ async function withPasswordRefusalAudit<T>(
   }
 }
 
-export function verifyPasswordChangeCaptcha(
+export async function verifyPasswordChangeCaptcha(
   input: unknown,
   context: CaptchaVerificationContext,
   audit: AuditContext,
-): Promise<void> {
+): Promise<Promise<void>> {
   const subject = audit.actorLogin === null ? null : normalizeLogin(audit.actorLogin);
-  return withPasswordRefusalAudit(context.db, audit, subject, () =>
-    verifyCaptchaOrThrow(input, context),
+  return await withPasswordRefusalAudit(
+    context.db,
+    audit,
+    subject,
+    async () => await verifyCaptchaOrThrow(input, context),
   );
 }
 
 /** The account as it is now. The guard ran earlier, so it can only have changed in between. */
-function loadActiveUser(db: AppDb, userId: string): UserRow {
-  const user = db.select().from(users).where(eq(users.id, userId)).get();
+async function loadActiveUser(db: AppDb, userId: string): Promise<UserRow> {
+  const user = (await db.select().from(users).where(eq(users.id, userId)))[0];
   if (!user || user.deletedAt !== null || user.isBlocked) throw notSignedIn();
   return user;
 }
@@ -141,8 +144,8 @@ function assertConfirmed(input: { newPassword: string; confirmNewPassword: strin
 
 // Only fixed violation codes leave the server. The message is the same for every violation and
 // names no profile data: the client turns the codes into specific text.
-function assertPasswordPolicy(db: AppDb, user: UserRow, newPassword: string): void {
-  const violations = validateNewPassword(newPassword, user, readSecuritySettings(db));
+async function assertPasswordPolicy(db: AppDb, user: UserRow, newPassword: string): Promise<void> {
+  const violations = validateNewPassword(newPassword, user, await readSecuritySettings(db));
   if (violations.length > 0) {
     throw new ApiError(
       400,
@@ -165,20 +168,17 @@ export async function assertNotReused(
   userId: string,
   newPassword: string,
 ): Promise<void> {
-  const current = db
-    .select({ passwordHash: users.passwordHash })
-    .from(users)
-    .where(eq(users.id, userId))
-    .get();
+  const current = (
+    await db.select({ passwordHash: users.passwordHash }).from(users).where(eq(users.id, userId))
+  )[0];
   if (!current) throw new Error('Cannot check password reuse: user not found.');
 
-  const history = db
+  const history = await db
     .select({ passwordHash: passwordHistory.passwordHash })
     .from(passwordHistory)
     .where(eq(passwordHistory.userId, userId))
     .orderBy(desc(passwordHistory.createdAt), desc(passwordHistory.id))
-    .limit(PASSWORD_HISTORY_SIZE)
-    .all();
+    .limit(PASSWORD_HISTORY_SIZE);
 
   for (const { passwordHash } of [current, ...history]) {
     if (await verifyPassword(passwordHash, newPassword)) {
@@ -198,36 +198,36 @@ export async function assertNotReused(
  * password's hash: it was not chosen by the user and must not count against what they may pick.
  * Shared by the ordinary password change and the administrator's reset.
  */
-export function rememberPasswordHash(
+export async function rememberPasswordHash(
   tx: AppTransaction,
   userId: string,
   passwordHash: string,
-): void {
-  tx.insert(passwordHistory).values({ userId, passwordHash }).run();
+): Promise<void> {
+  await tx.insert(passwordHistory).values({ userId, passwordHash });
   const newest = tx
     .select({ id: passwordHistory.id })
     .from(passwordHistory)
     .where(eq(passwordHistory.userId, userId))
     .orderBy(desc(passwordHistory.createdAt), desc(passwordHistory.id))
     .limit(PASSWORD_HISTORY_SIZE);
-  tx.delete(passwordHistory)
-    .where(and(eq(passwordHistory.userId, userId), notInArray(passwordHistory.id, newest)))
-    .run();
+  await tx
+    .delete(passwordHistory)
+    .where(and(eq(passwordHistory.userId, userId), notInArray(passwordHistory.id, newest)));
 }
 
 function nextStage(user: UserRow): PasswordChangeResult['authStage'] {
   return user.totpEnabledAt ? 'TOTP_CHALLENGE' : 'FULLY_AUTHENTICATED';
 }
 
-function sessionAfterPasswordChange(
+async function sessionAfterPasswordChange(
   tx: AppTransaction,
   user: UserRow,
   audit: AuditContext,
   kind: 'INITIAL' | 'ORDINARY' | 'EXPIRED',
-): CreatedSession {
-  revokeAllForUser(tx, user.id);
-  const session = createSession(tx, user.id, nextStage(user));
-  audit.record(tx, {
+): Promise<CreatedSession> {
+  await revokeAllForUser(tx, user.id);
+  const session = await createSession(tx, user.id, nextStage(user));
+  await audit.record(tx, {
     action: 'PASSWORD_CHANGED',
     outcome: 'SUCCESS',
     details: { kind },
@@ -263,12 +263,12 @@ export async function changePassword(
   input: ChangePasswordInput,
   context: PasswordChangeContext = { ip: 'unknown', requestId: 'password-change' },
 ): Promise<PasswordChangeResult> {
-  const user = loadActiveUser(db, session.userId);
+  const user = await loadActiveUser(db, session.userId);
   const audit = context.audit ?? requestAudit(context.requestId, context.ip, user);
-  return withPasswordRefusalAudit(db, audit, user.loginNormalized, async () => {
-    const settings = readSecuritySettings(db);
+  return await withPasswordRefusalAudit(db, audit, user.loginNormalized, async () => {
+    const settings = await readSecuritySettings(db);
     const reservedAt = clock.now();
-    const reservation = reservePasswordChangeAttempt(db, {
+    const reservation = await reservePasswordChangeAttempt(db, {
       loginNormalized: user.loginNormalized,
       ipKey: context.ip,
       now: reservedAt,
@@ -284,7 +284,7 @@ export async function changePassword(
 
     if (!(await verifyPassword(user.passwordHash, input.currentPassword))) {
       const now = clock.now();
-      const resolved = resolvePasswordChangeAttempt(db, reservation.attemptId, 'FAILED', {
+      const resolved = await resolvePasswordChangeAttempt(db, reservation.attemptId, 'FAILED', {
         now,
         maxAttempts: settings.maxFailedLoginAttempts,
         requestId: context.requestId,
@@ -300,7 +300,7 @@ export async function changePassword(
       }
       throw new ApiError(400, 'CURRENT_PASSWORD_INCORRECT', 'Obecne hasło jest niepoprawne');
     }
-    resolvePasswordChangeAttempt(db, reservation.attemptId, 'SUCCESS', {
+    await resolvePasswordChangeAttempt(db, reservation.attemptId, 'SUCCESS', {
       now: clock.now(),
       maxAttempts: settings.maxFailedLoginAttempts,
       requestId: context.requestId,
@@ -308,7 +308,7 @@ export async function changePassword(
       userAgent: context.userAgent,
     });
     assertConfirmed(input);
-    assertPasswordPolicy(db, user, input.newPassword);
+    await assertPasswordPolicy(db, user, input.newPassword);
     await assertNotReused(db, user.id, input.newPassword);
 
     // Hashing is asynchronous and a transaction is synchronous, so the hash is made first.
@@ -316,24 +316,20 @@ export async function changePassword(
     const now = clock.now();
     const kind = session.authStage === 'PASSWORD_EXPIRED' ? 'EXPIRED' : 'ORDINARY';
 
-    const created = db.transaction(
-      (tx) => {
-        // Guarded by the hash that was verified above: if another request replaced the password in
-        // the meantime this one must not overwrite it, nor file the wrong hash as "previous".
-        const { changes } = tx
-          .update(users)
-          .set({ passwordHash: newHash, passwordChangedAt: now, updatedAt: now })
-          .where(and(eq(users.id, user.id), eq(users.passwordHash, user.passwordHash)))
-          .run();
-        if (changes === 0) throw alreadyCompleted();
+    const created = await db.transaction(async (tx) => {
+      // Guarded by the hash that was verified above: if another request replaced the password in
+      // the meantime this one must not overwrite it, nor file the wrong hash as "previous".
+      const { rowCount: changes } = await tx
+        .update(users)
+        .set({ passwordHash: newHash, passwordChangedAt: now, updatedAt: now })
+        .where(and(eq(users.id, user.id), eq(users.passwordHash, user.passwordHash)));
+      if (changes === 0) throw alreadyCompleted();
 
-        // A temporary password is never remembered: it was not chosen by the user.
-        if (!user.mustChangePassword) rememberPasswordHash(tx, user.id, user.passwordHash);
+      // A temporary password is never remembered: it was not chosen by the user.
+      if (!user.mustChangePassword) await rememberPasswordHash(tx, user.id, user.passwordHash);
 
-        return sessionAfterPasswordChange(tx, user, audit, kind);
-      },
-      { behavior: 'immediate' },
-    );
+      return await sessionAfterPasswordChange(tx, user, audit, kind);
+    });
 
     return toResult(user, created);
   });
@@ -351,54 +347,50 @@ export async function changeInitialPassword(
   input: ChangeInitialPasswordInput,
   audit?: AuditContext,
 ): Promise<PasswordChangeResult> {
-  const user = loadActiveUser(db, session.userId);
+  const user = await loadActiveUser(db, session.userId);
   const actor = audit ?? requestAudit(randomUUID(), null, user);
-  return withPasswordRefusalAudit(db, actor, user.loginNormalized, async () => {
+  return await withPasswordRefusalAudit(db, actor, user.loginNormalized, async () => {
     // Reachable only when a concurrent request completed the change after this one was admitted.
     if (!user.mustChangePassword) throw alreadyCompleted();
 
     // A NULL expiry means "no deadline" (the seeded ADMIN's bootstrap password), as at login.
     const expiresAt = user.temporaryPasswordExpiresAt;
     if (expiresAt !== null && isTemporaryPasswordExpired(expiresAt, clock.now())) {
-      revokeSession(db, session.id);
+      await revokeSession(db, session.id);
       throw new ApiError(401, 'AUTH_TEMPORARY_PASSWORD_EXPIRED', 'Hasło tymczasowe wygasło');
     }
 
     assertConfirmed(input);
-    assertPasswordPolicy(db, user, input.newPassword);
+    await assertPasswordPolicy(db, user, input.newPassword);
     await assertNotReused(db, user.id, input.newPassword);
 
     const newHash = await hashPassword(input.newPassword);
     const now = clock.now();
 
-    const created = db.transaction(
-      (tx) => {
-        // The guard is what makes two concurrent requests with the same session safe: the first
-        // flips the flag, so the second matches no row. The hash condition also stops this request
-        // from overwriting a temporary password an administrator reissued while it was running.
-        const { changes } = tx
-          .update(users)
-          .set({
-            passwordHash: newHash,
-            mustChangePassword: false,
-            temporaryPasswordExpiresAt: null,
-            passwordChangedAt: now,
-            updatedAt: now,
-          })
-          .where(
-            and(
-              eq(users.id, user.id),
-              eq(users.mustChangePassword, true),
-              eq(users.passwordHash, user.passwordHash),
-            ),
-          )
-          .run();
-        if (changes === 0) throw alreadyCompleted();
+    const created = await db.transaction(async (tx) => {
+      // The guard is what makes two concurrent requests with the same session safe: the first
+      // flips the flag, so the second matches no row. The hash condition also stops this request
+      // from overwriting a temporary password an administrator reissued while it was running.
+      const { rowCount: changes } = await tx
+        .update(users)
+        .set({
+          passwordHash: newHash,
+          mustChangePassword: false,
+          temporaryPasswordExpiresAt: null,
+          passwordChangedAt: now,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(users.id, user.id),
+            eq(users.mustChangePassword, true),
+            eq(users.passwordHash, user.passwordHash),
+          ),
+        );
+      if (changes === 0) throw alreadyCompleted();
 
-        return sessionAfterPasswordChange(tx, user, actor, 'INITIAL');
-      },
-      { behavior: 'immediate' },
-    );
+      return await sessionAfterPasswordChange(tx, user, actor, 'INITIAL');
+    });
 
     return toResult(user, created);
   });

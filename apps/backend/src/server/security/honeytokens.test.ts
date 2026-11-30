@@ -13,9 +13,9 @@ const T0 = new Date('2030-01-01T00:00:00.000Z');
 const fakeClock = new FakeClock(T0);
 let db: AppDb;
 
-beforeEach(() => {
-  db = createMigratedDb();
-  db.transaction((tx) => seedHoneytokens(tx));
+beforeEach(async () => {
+  db = await createMigratedDb();
+  await db.transaction(async (tx) => await seedHoneytokens(tx));
   fakeClock.set(T0);
   fakeClock.install();
   clearAlertDispatchers();
@@ -31,11 +31,11 @@ afterEach(async () => {
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
   vi.useRealTimers();
-  db.$client.close();
+  await db.$client.end();
 });
 
-const fire = (ipKey = '203.0.113.9') =>
-  triggerHoneytoken({
+const fire = async (ipKey = '203.0.113.9') =>
+  await triggerHoneytoken({
     tokenId: ACCOUNT_TRAP_ID,
     source: 'ACCOUNT_TRAP',
     ctx: {
@@ -52,8 +52,8 @@ describe('triggerHoneytoken and CanarytokensDispatcher', () => {
     const fetchStub = vi.fn(async () => new Response(null, { status: 204 }));
     vi.stubGlobal('fetch', fetchStub);
 
-    const firstId = fire();
-    const secondId = fire();
+    const firstId = await fire();
+    const secondId = await fire();
     await flushPendingAlerts();
 
     expect(firstId).toMatch(/^[0-9a-f-]{36}$/);
@@ -70,15 +70,10 @@ describe('triggerHoneytoken and CanarytokensDispatcher', () => {
     );
 
     expect(
-      db
-        .select()
-        .from(securityEvents)
-        .all()
-        .map((event) => event.alertStatus)
-        .sort(),
+      (await db.select().from(securityEvents)).map((event) => event.alertStatus).sort(),
     ).toStrictEqual(['SENT', 'SUPPRESSED']);
     expect(
-      db.select().from(honeytokens).where(eq(honeytokens.id, ACCOUNT_TRAP_ID)).get(),
+      (await db.select().from(honeytokens).where(eq(honeytokens.id, ACCOUNT_TRAP_ID)))[0],
     ).toMatchObject({ triggerCount: 2, lastTriggeredAt: T0 });
   });
 
@@ -87,7 +82,7 @@ describe('triggerHoneytoken and CanarytokensDispatcher', () => {
     const fetchStub = vi.fn(async () => new Response(null, { status: 500 }));
     vi.stubGlobal('fetch', fetchStub);
 
-    const eventId = fire();
+    const eventId = await fire();
     expect(eventId).toBeTruthy();
     expect(fetchStub).toHaveBeenCalledOnce();
     await vi.advanceTimersByTimeAsync(125);
@@ -95,11 +90,12 @@ describe('triggerHoneytoken and CanarytokensDispatcher', () => {
 
     expect(fetchStub).toHaveBeenCalledTimes(2);
     expect(
-      db
-        .select()
-        .from(securityEvents)
-        .where(eq(securityEvents.id, eventId as string))
-        .get(),
+      (
+        await db
+          .select()
+          .from(securityEvents)
+          .where(eq(securityEvents.id, eventId as string))
+      )[0],
     ).toMatchObject({ alertStatus: 'FAILED' });
   });
 
@@ -108,37 +104,38 @@ describe('triggerHoneytoken and CanarytokensDispatcher', () => {
     const fetchStub = vi.fn();
     vi.stubGlobal('fetch', fetchStub);
 
-    const eventId = fire('198.51.100.4');
+    const eventId = await fire('198.51.100.4');
     await flushPendingAlerts();
 
     expect(fetchStub).not.toHaveBeenCalled();
     expect(
-      db
-        .select()
-        .from(securityEvents)
-        .where(eq(securityEvents.id, eventId as string))
-        .get(),
+      (
+        await db
+          .select()
+          .from(securityEvents)
+          .where(eq(securityEvents.id, eventId as string))
+      )[0],
     ).toMatchObject({ alertStatus: 'SUPPRESSED' });
   });
 
-  it('ignores a missing, disabled or wrong-kind token without creating an event', () => {
+  it('ignores a missing, disabled or wrong-kind token without creating an event', async () => {
     expect(
-      triggerHoneytoken({
+      await triggerHoneytoken({
         tokenId: 'missing',
         source: 'ACCOUNT_TRAP',
         ctx: { db, ipKey: 'unknown', requestId: 'missing' },
       }),
     ).toBeUndefined();
     expect(
-      triggerHoneytoken({
+      await triggerHoneytoken({
         tokenId: ACCOUNT_TRAP_ID,
         source: 'AWS_KEYS',
         ctx: { db, ipKey: 'unknown', requestId: 'wrong-kind' },
       }),
     ).toBeUndefined();
-    db.update(honeytokens).set({ enabled: false }).where(eq(honeytokens.id, ACCOUNT_TRAP_ID)).run();
-    expect(fire()).toBeUndefined();
-    expect(db.select().from(securityEvents).all()).toEqual([]);
+    await db.update(honeytokens).set({ enabled: false }).where(eq(honeytokens.id, ACCOUNT_TRAP_ID));
+    expect(await fire()).toBeUndefined();
+    expect(await db.select().from(securityEvents)).toEqual([]);
   });
 
   it('suppresses unrelated events and refuses a non-HTTPS production endpoint', async () => {

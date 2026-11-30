@@ -1,5 +1,13 @@
 import { sql } from 'drizzle-orm';
-import { check, integer, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
+import {
+  boolean,
+  check,
+  integer,
+  pgTable,
+  text,
+  timestamp,
+  uniqueIndex,
+} from 'drizzle-orm/pg-core';
 import { clock } from '../../time/clock';
 
 export const HONEYTOKEN_KINDS = ['ACCOUNT_TRAP', 'AWS_KEYS'] as const;
@@ -11,9 +19,9 @@ export type HoneytokenKind = (typeof HONEYTOKEN_KINDS)[number];
  * it. `login_normalized` is set for an account trap only (a login that has no user row) and is
  * unique, so one login cannot be two traps. `alert_url_env` holds the NAME of the environment
  * variable with the Canarytokens URL: the URL itself is a secret and never enters the database.
- * Timestamps are UTC epoch milliseconds.
+ * Timestamps are timezone-aware.
  */
-export const honeytokens = sqliteTable(
+export const honeytokens = pgTable(
   'honeytokens',
   {
     id: text('id').primaryKey(),
@@ -21,11 +29,11 @@ export const honeytokens = sqliteTable(
     label: text('label').notNull(),
     loginNormalized: text('login_normalized'),
     alertUrlEnv: text('alert_url_env'),
-    enabled: integer('enabled', { mode: 'boolean' }).notNull().default(true),
-    createdAt: integer('created_at', { mode: 'timestamp_ms' })
+    enabled: boolean('enabled').notNull().default(true),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' })
       .notNull()
       .$defaultFn(() => clock.now()),
-    lastTriggeredAt: integer('last_triggered_at', { mode: 'timestamp_ms' }),
+    lastTriggeredAt: timestamp('last_triggered_at', { withTimezone: true, mode: 'date' }),
     triggerCount: integer('trigger_count').notNull().default(0),
   },
   (t) => [

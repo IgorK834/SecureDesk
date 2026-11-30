@@ -60,11 +60,11 @@ setUpSharedTestDb();
 beforeAll(async () => {
   hash = await hashPassword(PASSWORD);
 });
-beforeEach(() => {
+beforeEach(async () => {
   clock.set(NOW);
   clock.install();
-  ids = seedWorld(db);
-  db.update(users).set({ passwordHash: hash }).where(eq(users.id, ids.employee1!)).run();
+  ids = await seedWorld(db);
+  await db.update(users).set({ passwordHash: hash }).where(eq(users.id, ids.employee1!));
   vi.stubEnv('TRUST_PROXY', 'true');
   vi.stubEnv('TRUSTED_PROXY_HOPS', '1');
   vi.stubEnv('CAPTCHA_LOGIN_PROVIDER', 'internal');
@@ -77,15 +77,15 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-const asUser = (loginName: string, stage?: AuthStage) =>
-  createApiClient().signIn(signInAs(db, ids[loginName]!, stage));
-const auditRows = () => db.select().from(auditLog).orderBy(auditLog.seq).all();
+const asUser = async (loginName: string, stage?: AuthStage) =>
+  createApiClient().signIn(await signInAs(db, ids[loginName]!, stage));
+const auditRows = async () => await db.select().from(auditLog).orderBy(auditLog.seq);
 const details = (row: { details: string }) => JSON.parse(row.details);
-const user = (id: string) => db.select().from(users).where(eq(users.id, id)).get();
+const user = async (id: string) => (await db.select().from(users).where(eq(users.id, id)))[0];
 const userPath = (id: string, suffix = '') => '/api/admin/users/' + id + suffix;
 const target = (id: string) => ({ params: { id }, headers: forwarded });
-function captcha(purpose: 'login' | 'change-password') {
-  const issued = issueInternalChallenge(
+async function captcha(purpose: 'login' | 'change-password') {
+  const issued = await issueInternalChallenge(
     db,
     { purpose, ipKey: IP_KEY, now: clock.now() },
     process.env,
@@ -93,20 +93,24 @@ function captcha(purpose: 'login' | 'change-password') {
   return { challengeId: issued.publicChallenge.challengeId, answer: issued.expectedAnswer };
 }
 
-const credentialsChange = () => ({
+const credentialsChange = async () => ({
   currentPassword: PASSWORD,
   newPassword: NEW_PASSWORD,
   confirmNewPassword: NEW_PASSWORD,
-  captcha: captcha('change-password'),
+  captcha: await captcha('change-password'),
 });
 
-function loginAttempt(loginName: string, password = WRONG, fields: Record<string, unknown> = {}) {
+async function loginAttempt(
+  loginName: string,
+  password = WRONG,
+  fields: Record<string, unknown> = {},
+) {
   return createApiClient().post(login, '/api/auth/login', {
     headers: forwarded,
     json: {
       login: loginName,
       password,
-      captcha: Object.hasOwn(fields, 'captcha') ? undefined : captcha('login'),
+      captcha: Object.hasOwn(fields, 'captcha') ? undefined : await captcha('login'),
       ...fields,
     },
   });
@@ -114,8 +118,8 @@ function loginAttempt(loginName: string, password = WRONG, fields: Record<string
 
 describe('authentication audit events', () => {
   it('SEC-63, SEC-64 and SEC-67 record login outcomes, account lock and trap without credential material', async () => {
-    db.insert(securitySettings).values({ id: 1, maxFailedLoginAttempts: 3 }).run();
-    db.transaction(seedHoneytokens);
+    await db.insert(securitySettings).values({ id: 1, maxFailedLoginAttempts: 3 });
+    await db.transaction(seedHoneytokens);
     const success = await loginAttempt('employee1', PASSWORD);
     const cookie = success.headers
       .getSetCookie()
@@ -137,7 +141,7 @@ describe('authentication audit events', () => {
     expect((await loginAttempt('employee1')).status).toBe(429);
     expect((await loginAttempt('employee1', PASSWORD)).status).toBe(429);
 
-    const rows = auditRows();
+    const rows = await auditRows();
     expect(
       rows.map((row) => [row.action, row.outcome, details(row).reason, row.subjectLogin]),
     ).toEqual([
@@ -165,13 +169,9 @@ describe('authentication audit events', () => {
     expect(rows[8]?.requestId).toBe(rows[9]?.requestId);
     expect(rows[2]?.subjectRef).toMatch(/^ref:[a-f0-9]{16}$/);
     expect(rows[2]?.subjectRef).toBe(rows[6]?.subjectRef);
-    expect(
-      db
-        .select()
-        .from(securityEvents)
-        .all()
-        .map((row) => row.type),
-    ).toContain('ACCOUNT_LOCKED');
+    expect((await db.select().from(securityEvents)).map((row) => row.type)).toContain(
+      'ACCOUNT_LOCKED',
+    );
     for (const row of rows) {
       expect(row).toMatchObject({
         occurredAt: NOW.toISOString(),
@@ -193,24 +193,22 @@ describe('authentication audit events', () => {
   });
 
   it('records one IP block refusal per full address in a five-minute bucket across 1000 requests', async () => {
-    db.insert(securitySettings).values({ id: 1, ipFailedAttemptLimit: 5 }).run();
-    db.insert(loginAttempts)
-      .values(
-        Array.from({ length: 5 }, () => ({
-          kind: 'HONEYPOT' as const,
-          outcome: 'FAILED' as const,
-          ipKey: IP_KEY,
-          occurredAt: NOW,
-          resolvedAt: NOW,
-        })),
-      )
-      .run();
+    await db.insert(securitySettings).values({ id: 1, ipFailedAttemptLimit: 5 });
+    await db.insert(loginAttempts).values(
+      Array.from({ length: 5 }, () => ({
+        kind: 'HONEYPOT' as const,
+        outcome: 'FAILED' as const,
+        ipKey: IP_KEY,
+        occurredAt: NOW,
+        resolvedAt: NOW,
+      })),
+    );
 
     for (let i = 0; i < 1000; i++) {
       const response = await loginAttempt('private-blocked-input', WRONG, { captcha: undefined });
       expect(response.status).toBe(429);
     }
-    expect(auditRows()).toMatchObject([
+    expect(await auditRows()).toMatchObject([
       {
         action: 'AUTH_LOGIN_FAILURE',
         details: '{"reason":"IP_BLOCKED"}',
@@ -224,19 +222,19 @@ describe('authentication audit events', () => {
     clock.advance(5 * 60 * 1000);
     const response = await loginAttempt('private-blocked-input', WRONG, { captcha: undefined });
     expect(response.status).toBe(429);
-    expect(auditRows()).toHaveLength(2);
+    expect(await auditRows()).toHaveLength(2);
   }, 20_000);
 
   it.each([
     ['IDLE', 15 * 60 * 1000],
     ['ABSOLUTE', SESSION_ABSOLUTE_LIFETIME_MS],
   ] as const)('records %s session expiry once with request metadata', async (kind, elapsed) => {
-    const client = asUser('employee1');
+    const client = await asUser('employee1');
     clock.advance(elapsed);
     for (let i = 0; i < 2; i++) {
       expect((await client.get(me, '/api/auth/me', { headers: forwarded })).status).toBe(401);
     }
-    expect(auditRows()).toMatchObject([
+    expect(await auditRows()).toMatchObject([
       {
         action: 'AUTH_SESSION_EXPIRED',
         outcome: 'SUCCESS',
@@ -250,13 +248,13 @@ describe('authentication audit events', () => {
   });
 
   it('records logout with the authenticated actor and prevents subsequent use of the session', async () => {
-    const credentials = signInAs(db, ids.employee1!);
+    const credentials = await signInAs(db, ids.employee1!);
     const client = createApiClient().signIn(credentials);
     expect((await client.post(logout, '/api/auth/logout', { headers: forwarded })).status).toBe(
       204,
     );
     expect((await createApiClient().signIn(credentials).get(me, '/api/auth/me')).status).toBe(401);
-    expect(auditRows()).toMatchObject([
+    expect(await auditRows()).toMatchObject([
       {
         action: 'AUTH_LOGOUT',
         actorType: 'USER',
@@ -267,7 +265,7 @@ describe('authentication audit events', () => {
         occurredAt: NOW.toISOString(),
       },
     ]);
-    expect(JSON.stringify(auditRows())).not.toContain(credentials.token);
+    expect(JSON.stringify(await auditRows())).not.toContain(credentials.token);
   });
 });
 
@@ -278,8 +276,8 @@ describe('password audit events', () => {
     ['INITIAL', 'INITIAL_PASSWORD_CHANGE'],
   ] as const)('SEC-68 records a successful %s change without credentials', async (kind, stage) => {
     if (kind === 'INITIAL')
-      db.update(users).set({ mustChangePassword: true }).where(eq(users.id, ids.employee1!)).run();
-    const client = asUser('employee1', stage);
+      await db.update(users).set({ mustChangePassword: true }).where(eq(users.id, ids.employee1!));
+    const client = await asUser('employee1', stage);
     const response =
       kind === 'INITIAL'
         ? await client.post(initialChange, '/api/auth/change-initial-password', {
@@ -287,15 +285,15 @@ describe('password audit events', () => {
             json: {
               newPassword: NEW_PASSWORD,
               confirmNewPassword: NEW_PASSWORD,
-              captcha: captcha('change-password'),
+              captcha: await captcha('change-password'),
             },
           })
         : await client.post(change, '/api/auth/change-password', {
             headers: forwarded,
-            json: credentialsChange(),
+            json: await credentialsChange(),
           });
     expect(response.status).toBe(200);
-    const rows = auditRows();
+    const rows = await auditRows();
     expect(rows).toMatchObject([
       {
         action: 'PASSWORD_CHANGED',
@@ -318,12 +316,14 @@ describe('password audit events', () => {
     ['REUSED', { newPassword: PASSWORD, confirmNewPassword: PASSWORD }],
     ['CAPTCHA_FAILED', { captcha: undefined }],
   ] as const)('SEC-68 records %s with only fixed reason data', async (reason, override) => {
-    const response = await asUser('employee1').post(change, '/api/auth/change-password', {
+    const response = await (
+      await asUser('employee1')
+    ).post(change, '/api/auth/change-password', {
       headers: forwarded,
-      json: { ...credentialsChange(), ...override },
+      json: { ...(await credentialsChange()), ...override },
     });
     expect(response.status).toBe(400);
-    const rows = auditRows();
+    const rows = await auditRows();
     expect(rows).toMatchObject([
       {
         action: 'PASSWORD_CHANGE_FAILED',
@@ -340,43 +340,41 @@ describe('password audit events', () => {
   });
 
   it('records expired temporary credentials and brute-force refusals', async () => {
-    db.update(users)
+    await db
+      .update(users)
       .set({ mustChangePassword: true, temporaryPasswordExpiresAt: NOW })
-      .where(eq(users.id, ids.employee1!))
-      .run();
-    const expired = await asUser('employee1', 'INITIAL_PASSWORD_CHANGE').post(
-      initialChange,
-      '/api/auth/change-initial-password',
-      {
-        headers: forwarded,
-        json: {
-          newPassword: NEW_PASSWORD,
-          confirmNewPassword: NEW_PASSWORD,
-          captcha: captcha('change-password'),
-        },
+      .where(eq(users.id, ids.employee1!));
+    const expired = await (
+      await asUser('employee1', 'INITIAL_PASSWORD_CHANGE')
+    ).post(initialChange, '/api/auth/change-initial-password', {
+      headers: forwarded,
+      json: {
+        newPassword: NEW_PASSWORD,
+        confirmNewPassword: NEW_PASSWORD,
+        captcha: await captcha('change-password'),
       },
-    );
+    });
     expect(expired.status).toBe(401);
 
-    db.insert(securitySettings).values({ id: 1, maxFailedLoginAttempts: 3 }).run();
-    db.insert(loginAttempts)
-      .values(
-        Array.from({ length: 3 }, () => ({
-          kind: 'PASSWORD_CHANGE' as const,
-          outcome: 'FAILED' as const,
-          ipKey: IP_KEY,
-          loginNormalized: 'employee1',
-          occurredAt: NOW,
-          resolvedAt: NOW,
-        })),
-      )
-      .run();
-    const refused = await asUser('employee1').post(change, '/api/auth/change-password', {
+    await db.insert(securitySettings).values({ id: 1, maxFailedLoginAttempts: 3 });
+    await db.insert(loginAttempts).values(
+      Array.from({ length: 3 }, () => ({
+        kind: 'PASSWORD_CHANGE' as const,
+        outcome: 'FAILED' as const,
+        ipKey: IP_KEY,
+        loginNormalized: 'employee1',
+        occurredAt: NOW,
+        resolvedAt: NOW,
+      })),
+    );
+    const refused = await (
+      await asUser('employee1')
+    ).post(change, '/api/auth/change-password', {
       headers: forwarded,
-      json: credentialsChange(),
+      json: await credentialsChange(),
     });
     expect(refused.status).toBe(429);
-    expect(auditRows().map(details)).toEqual([
+    expect((await auditRows()).map(details)).toEqual([
       { reason: 'TEMPORARY_PASSWORD_EXPIRED' },
       { reason: 'BRUTE_FORCE_LIMIT' },
     ]);
@@ -384,13 +382,15 @@ describe('password audit events', () => {
 
   it('records an administrator reset with actor and target and leaves the temporary password out', async () => {
     const id = ids.employee1!;
-    const response = await asUser('ADMIN').post(resetPassword, userPath(id, '/reset-password'), {
+    const response = await (
+      await asUser('ADMIN')
+    ).post(resetPassword, userPath(id, '/reset-password'), {
       ...target(id),
       json: {},
     });
     expect(response.status).toBe(200);
     const { temporaryPassword } = await response.json();
-    const rows = auditRows();
+    const rows = await auditRows();
     expect(rows).toMatchObject([
       {
         action: 'PASSWORD_RESET_BY_ADMIN',
@@ -403,30 +403,37 @@ describe('password audit events', () => {
       },
     ]);
     expect(JSON.stringify(rows)).not.toContain(temporaryPassword.value);
-    expect(JSON.stringify(rows)).not.toContain(user(id)?.passwordHash);
+    expect(JSON.stringify(rows)).not.toContain((await user(id))?.passwordHash);
   });
 
   it('leaves no success entry when the credential swap fails', async () => {
-    db.$client.exec(
-      "CREATE TRIGGER test_swap_failure BEFORE UPDATE OF password_hash ON users BEGIN SELECT RAISE(ABORT, 'synthetic'); END;",
+    await db.$client.query(
+      `CREATE FUNCTION test_swap_failure() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'synthetic'; END; $$;
+        CREATE TRIGGER test_swap_failure BEFORE UPDATE OF password_hash ON users
+        FOR EACH ROW EXECUTE FUNCTION test_swap_failure();`,
     );
-    const response = await asUser('employee1').post(change, '/api/auth/change-password', {
+    const response = await (
+      await asUser('employee1')
+    ).post(change, '/api/auth/change-password', {
       headers: forwarded,
-      json: credentialsChange(),
+      json: await credentialsChange(),
     });
     expect(response.status).toBe(500);
-    expect(user(ids.employee1!)?.passwordHash).toBe(hash);
-    expect(auditRows()).toEqual([]);
+    expect((await user(ids.employee1!))?.passwordHash).toBe(hash);
+    expect(await auditRows()).toEqual([]);
   });
 
   it('records a refused administrator password reset for a missing target', async () => {
     const id = '00000000-0000-4000-8000-0000000000ff';
-    const response = await asUser('ADMIN').post(resetPassword, userPath(id, '/reset-password'), {
+    const response = await (
+      await asUser('ADMIN')
+    ).post(resetPassword, userPath(id, '/reset-password'), {
       ...target(id),
       json: {},
     });
     expect(response.status).toBe(404);
-    expect(auditRows()).toMatchObject([
+    expect(await auditRows()).toMatchObject([
       {
         action: 'PASSWORD_RESET_BY_ADMIN',
         outcome: 'FAILURE',
@@ -440,7 +447,7 @@ describe('password audit events', () => {
 
 describe('administrator account audit events', () => {
   it('SEC-69 records all eight actions with actor, subject, address and time', async () => {
-    const admin = asUser('ADMIN');
+    const admin = await asUser('ADMIN');
     const created = await admin.post(accounts, '/api/admin/users', {
       headers: forwarded,
       json: { login: 'Audit.Target', firstName: 'Initial', lastName: 'Person', role: 'GUEST' },
@@ -448,7 +455,7 @@ describe('administrator account audit events', () => {
     expect(created.status).toBe(201);
     const { user: result, temporaryPassword } = await created.json();
     const id: string = result.id;
-    const originalHash = user(id)?.passwordHash;
+    const originalHash = (await user(id))?.passwordHash;
     const path = userPath(id);
     const updated = await admin.patch(account, path, {
       ...target(id),
@@ -467,7 +474,7 @@ describe('administrator account audit events', () => {
     ).toBe(204);
     expect((await admin.delete(account, path, target(id))).status).toBe(204);
 
-    const rows = auditRows();
+    const rows = await auditRows();
     expect(rows.map((row) => [row.action, details(row)])).toEqual([
       ['USER_CREATED', { userId: id }],
       ['USER_UPDATED', { changedFields: ['firstName'] }],
@@ -496,13 +503,13 @@ describe('administrator account audit events', () => {
 
   it('records both protected-account refusals without modifying ADMIN', async () => {
     const id = ids.ADMIN!;
-    const before = user(id);
-    const admin = asUser('ADMIN');
+    const before = await user(id);
+    const admin = await asUser('ADMIN');
     expect((await admin.post(block, userPath(id, '/block'), target(id))).status).toBe(409);
     expect((await admin.delete(account, userPath(id), target(id))).status).toBe(409);
 
-    expect(user(id)).toEqual(before);
-    expect(auditRows()).toMatchObject([
+    expect(await user(id)).toEqual(before);
+    expect(await auditRows()).toMatchObject([
       {
         action: 'USER_BLOCKED',
         outcome: 'FAILURE',
@@ -520,15 +527,17 @@ describe('administrator account audit events', () => {
 
   it('records a timestamp-only account edit with an empty changed-fields list', async () => {
     const id = ids.employee1!;
-    const firstName = user(id)?.firstName;
+    const firstName = (await user(id))?.firstName;
     clock.advance(1);
-    const response = await asUser('ADMIN').patch(account, userPath(id), {
+    const response = await (
+      await asUser('ADMIN')
+    ).patch(account, userPath(id), {
       ...target(id),
       json: { firstName },
     });
     expect(response.status).toBe(200);
-    expect(user(id)?.updatedAt).toEqual(clock.now());
-    expect(auditRows()).toMatchObject([
+    expect((await user(id))?.updatedAt).toEqual(clock.now());
+    expect(await auditRows()).toMatchObject([
       {
         action: 'USER_UPDATED',
         outcome: 'SUCCESS',
@@ -539,29 +548,36 @@ describe('administrator account audit events', () => {
 
   it('rolls back the update and its first entry when the role-change audit write fails', async () => {
     const id = ids.employee1!;
-    const before = user(id);
-    db.$client.exec(
-      "CREATE TRIGGER test_role_audit_failure BEFORE INSERT ON audit_log WHEN NEW.action = 'USER_ROLE_CHANGED' BEGIN SELECT RAISE(ABORT, 'synthetic'); END;",
+    const before = await user(id);
+    await db.$client.query(
+      `CREATE FUNCTION test_role_audit_failure() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'synthetic'; END; $$;
+        CREATE TRIGGER test_role_audit_failure BEFORE INSERT ON audit_log
+        FOR EACH ROW WHEN (NEW.action = 'USER_ROLE_CHANGED') EXECUTE FUNCTION test_role_audit_failure();`,
     );
-    const response = await asUser('ADMIN').patch(account, userPath(id), {
+    const response = await (
+      await asUser('ADMIN')
+    ).patch(account, userPath(id), {
       ...target(id),
       json: { firstName: 'Changed', role: 'MANAGER' },
     });
     expect(response.status).toBe(500);
     expect(await response.json()).toMatchObject({ error: { code: 'AUDIT_UNAVAILABLE' } });
-    expect(user(id)).toEqual(before);
-    expect(auditRows()).toEqual([]);
+    expect(await user(id)).toEqual(before);
+    expect(await auditRows()).toEqual([]);
   });
 });
 
 describe('settings and access control audit events', () => {
   it('SEC-70 records one settings entry with both before-and-after values and retains the legacy event', async () => {
-    const result = await asUser('ADMIN').patch(settings, '/api/admin/security-settings', {
+    const result = await (
+      await asUser('ADMIN')
+    ).patch(settings, '/api/admin/security-settings', {
       headers: forwarded,
       json: { minPasswordLength: 16, rejectPersonalDataInPassword: true },
     });
     expect(result.status).toBe(200);
-    const rows = auditRows();
+    const rows = await auditRows();
     expect(rows).toMatchObject([
       {
         action: 'SETTINGS_CHANGED',
@@ -578,7 +594,7 @@ describe('settings and access control audit events', () => {
         { key: 'rejectPersonalDataInPassword', from: false, to: true },
       ],
     });
-    expect(db.select().from(securityEvents).all()).toMatchObject([
+    expect(await db.select().from(securityEvents)).toMatchObject([
       {
         type: 'SECURITY_SETTINGS_CHANGED',
         userId: ids.ADMIN,
@@ -588,28 +604,32 @@ describe('settings and access control audit events', () => {
   });
 
   it('rolls back the settings change when its audit insert fails', async () => {
-    rejectAuditInserts(db);
-    const rejected = await asUser('ADMIN').patch(settings, '/api/admin/security-settings', {
+    await rejectAuditInserts(db);
+    const rejected = await (
+      await asUser('ADMIN')
+    ).patch(settings, '/api/admin/security-settings', {
       headers: forwarded,
       json: { sessionIdleTimeoutMinutes: 20 },
     });
     expect(rejected.status).toBe(500);
     expect(await rejected.json()).toMatchObject({ error: { code: 'AUDIT_UNAVAILABLE' } });
-    expect(db.select().from(securitySettings).all()).toEqual([]);
-    expect(db.select().from(securityEvents).all()).toEqual([]);
-    expect(auditRows()).toEqual([]);
+    expect(await db.select().from(securitySettings)).toEqual([]);
+    expect(await db.select().from(securityEvents)).toEqual([]);
+    expect(await auditRows()).toEqual([]);
   });
 
   it('SEC-71 records permission, CSRF and stage refusals with the right actors and excludes anonymous 401s', async () => {
     const usersUrl = '/api/admin/users';
     expect((await createApiClient().get(accounts, usersUrl)).status).toBe(401);
-    expect(auditRows()).toEqual([]);
-    expect((await asUser('guest1').get(accounts, usersUrl, { headers: forwarded })).status).toBe(
-      403,
-    );
+    expect(await auditRows()).toEqual([]);
+    expect(
+      (await (await asUser('guest1')).get(accounts, usersUrl, { headers: forwarded })).status,
+    ).toBe(403);
     expect(
       (
-        await asUser('ADMIN').patch(settings, '/api/admin/security-settings', {
+        await (
+          await asUser('ADMIN')
+        ).patch(settings, '/api/admin/security-settings', {
           headers: { ...forwarded, origin: 'https://other.example' },
           json: { sessionIdleTimeoutMinutes: 20 },
         })
@@ -617,17 +637,22 @@ describe('settings and access control audit events', () => {
     ).toBe(403);
     expect(
       (
-        await asUser('employee1', 'INITIAL_PASSWORD_CHANGE').get(accounts, usersUrl, {
+        await (
+          await asUser('employee1', 'INITIAL_PASSWORD_CHANGE')
+        ).get(accounts, usersUrl, {
           headers: forwarded,
         })
       ).status,
     ).toBe(403);
     expect(
-      (await asUser('employee1', 'TOTP_CHALLENGE').get(accounts, usersUrl, { headers: forwarded }))
-        .status,
+      (
+        await (
+          await asUser('employee1', 'TOTP_CHALLENGE')
+        ).get(accounts, usersUrl, { headers: forwarded })
+      ).status,
     ).toBe(403);
 
-    const rows = auditRows();
+    const rows = await auditRows();
     expect(rows.map((row) => [row.actorUserId, row.actorLogin, details(row)])).toEqual([
       [ids.guest1, 'guest1', { reason: 'PERMISSION', route: 'admin.users.list' }],
       [ids.ADMIN, 'ADMIN', { reason: 'CSRF', route: 'admin.security_settings.update' }],
@@ -645,23 +670,24 @@ describe('settings and access control audit events', () => {
   });
 
   it('records only the resource kind and keeps an unreadable ticket indistinguishable from a missing ticket', async () => {
-    const stored = db
-      .insert(tickets)
-      .values({
-        title: 'Private ticket title',
-        description: 'Private ticket body',
-        createdByUserId: ids.guest1!,
-      })
-      .returning({ id: tickets.id })
-      .get();
+    const stored = (
+      await db
+        .insert(tickets)
+        .values({
+          title: 'Private ticket title',
+          description: 'Private ticket body',
+          createdByUserId: ids.guest1!,
+        })
+        .returning({ id: tickets.id })
+    )[0];
     const missingId = '00000000-0000-4000-8000-0000000000ff';
-    const client = asUser('guest2');
+    const client = await asUser('guest2');
     const denied = await client.get(ticket, '/api/tickets/' + stored.id, target(stored.id));
     const missing = await client.get(ticket, '/api/tickets/' + missingId, target(missingId));
 
     expect([denied.status, missing.status]).toEqual([404, 404]);
     expect(await denied.text()).toBe(await missing.text());
-    const rows = auditRows();
+    const rows = await auditRows();
     expect(rows).toMatchObject([
       {
         action: 'OBJECT_ACCESS_DENIED',
@@ -680,7 +706,7 @@ describe('settings and access control audit events', () => {
 
 describe('TOTP and decoy audit events', () => {
   it('records enrollment, challenge success and refusals, and disabling without secrets or codes', async () => {
-    const client = asUser('employee1');
+    const client = await asUser('employee1');
     const postOptions = { headers: forwarded };
     const pending = await client.post(enrollTotp, '/api/auth/totp/enroll', {
       ...postOptions,
@@ -712,7 +738,7 @@ describe('TOTP and decoy audit events', () => {
     const wrong = ['123456', '234567', '345678', '456789'].find(
       (code) => !currentCodes.includes(code),
     )!;
-    const restricted = asUser('employee1', 'TOTP_CHALLENGE');
+    const restricted = await asUser('employee1', 'TOTP_CHALLENGE');
     const challenge = (code: string) =>
       restricted.post(challengeTotp, '/api/auth/totp/challenge', {
         ...postOptions,
@@ -744,7 +770,7 @@ describe('TOTP and decoy audit events', () => {
       ).status,
     ).toBe(204);
 
-    const rows = auditRows();
+    const rows = await auditRows();
     expect(rows.map((row) => [row.action, row.outcome, details(row)])).toEqual([
       ['TOTP_ENROLLED', 'SUCCESS', {}],
       ['AUTH_TOTP_CHALLENGE', 'FAILURE', { reason: 'INVALID_CODE' }],
@@ -762,7 +788,7 @@ describe('TOTP and decoy audit events', () => {
   });
 
   it('records decoy accesses alongside the aggregated Module 2 signal', async () => {
-    db.transaction(seedHoneytokens);
+    await db.transaction(seedHoneytokens);
     vi.stubEnv('CANARY_ALERTS_ENABLED', 'false');
     vi.stubEnv('ALERT_WEBHOOK_URL', '');
     vi.stubEnv('CANARY_DECOY_AWS_ACCESS_KEY_ID', 'synthetic-decoy-access-value');
@@ -775,7 +801,7 @@ describe('TOTP and decoy audit events', () => {
         );
       }
 
-      const rows = auditRows();
+      const rows = await auditRows();
       expect(rows).toHaveLength(2);
       for (const row of rows)
         expect(row).toMatchObject({
@@ -785,7 +811,7 @@ describe('TOTP and decoy audit events', () => {
           details: '{"resource":"/api/backup/config"}',
         });
       expect(JSON.stringify(rows)).not.toContain('synthetic-decoy-');
-      const signals = db.select().from(securityEvents).all();
+      const signals = await db.select().from(securityEvents);
       expect(signals).toMatchObject([{ type: 'DECOY_RESOURCE_ACCESSED' }]);
       expect(details(signals[0]!)).toMatchObject({ count: 2 });
     } finally {

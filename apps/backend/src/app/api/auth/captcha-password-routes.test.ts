@@ -47,10 +47,10 @@ beforeAll(async () => {
   currentHash = await hashPassword(CURRENT);
 });
 
-beforeEach(() => {
+beforeEach(async () => {
   resetCaptchaCircuitBreakerForTests();
   for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
-  userId = insertUser(db, {
+  userId = await insertUser(db, {
     login: 'captcha-user',
     passwordHash: currentHash,
     passwordChangedAt: new Date('2030-01-01T00:00:00.000Z'),
@@ -66,17 +66,18 @@ afterEach(() => {
   resetCaptchaCircuitBreakerForTests();
 });
 
-function csrfFor(token: string): string {
-  const session = db
-    .select()
-    .from(sessions)
-    .where(eq(sessions.tokenHash, hashSessionToken(token)))
-    .get();
+async function csrfFor(token: string): Promise<string> {
+  const session = (
+    await db
+      .select()
+      .from(sessions)
+      .where(eq(sessions.tokenHash, hashSessionToken(token)))
+  )[0];
   if (!session) throw new Error('test session is missing');
   return csrfTokenForSession(session.id);
 }
 
-function post(
+async function post(
   handler: typeof changePassword,
   path: string,
   token: string,
@@ -89,7 +90,7 @@ function post(
         'content-type': 'application/json',
         origin: 'http://localhost:3000',
         cookie: `__Host-sd_session=${token}`,
-        'x-xsrf-token': csrfFor(token),
+        'x-xsrf-token': await csrfFor(token),
       },
       body: JSON.stringify(body),
     }),
@@ -103,30 +104,26 @@ const valid = (captcha?: { token: string }) => ({
   ...(captcha && { captcha }),
 });
 
-const credentials = () => ({
-  users: db.select().from(users).all(),
-  history: db.select().from(passwordHistory).all(),
+const credentials = async () => ({
+  users: await db.select().from(users),
+  history: await db.select().from(passwordHistory),
 });
 
 describe('password routes preserve credentials after CAPTCHA refusal (SEC-44)', () => {
   it('maps a missing proof to 400 without checking the current password', async () => {
-    const before = credentials();
-    const { token } = createSession(db, userId, 'FULLY_AUTHENTICATED');
+    const before = await credentials();
+    const { token } = await createSession(db, userId, 'FULLY_AUTHENTICATED');
 
     const response = await post(changePassword, '/api/auth/change-password', token, valid());
 
     expect(response.status).toBe(400);
     expect((await response.json()).error.code).toBe('CAPTCHA_REQUIRED');
     expect(verifyPassword).not.toHaveBeenCalled();
-    expect(credentials()).toStrictEqual(before);
-    expect(db.select().from(loginAttempts).all()).toHaveLength(1);
-    expect(
-      db
-        .select()
-        .from(securityEvents)
-        .all()
-        .map((event) => event.type),
-    ).toStrictEqual(['CAPTCHA_FAILED']);
+    expect(await credentials()).toStrictEqual(before);
+    expect(await db.select().from(loginAttempts)).toHaveLength(1);
+    expect((await db.select().from(securityEvents)).map((event) => event.type)).toStrictEqual([
+      'CAPTCHA_FAILED',
+    ]);
   });
 
   it.each([
@@ -143,8 +140,8 @@ describe('password routes preserve credentials after CAPTCHA refusal (SEC-44)', 
         'fetch',
         vi.fn(async () => providerResponse),
       );
-      const before = credentials();
-      const { token } = createSession(db, userId, 'FULLY_AUTHENTICATED');
+      const before = await credentials();
+      const { token } = await createSession(db, userId, 'FULLY_AUTHENTICATED');
 
       const response = await post(
         changePassword,
@@ -156,16 +153,16 @@ describe('password routes preserve credentials after CAPTCHA refusal (SEC-44)', 
       expect(response.status).toBe(status);
       expect((await response.json()).error.code).toBe(code);
       expect(verifyPassword).not.toHaveBeenCalled();
-      expect(credentials()).toStrictEqual(before);
+      expect(await credentials()).toStrictEqual(before);
     },
   );
 
   it('also protects the forced initial-password route', async () => {
-    db.update(users)
+    await db
+      .update(users)
       .set({ mustChangePassword: true, temporaryPasswordExpiresAt: null })
-      .where(eq(users.id, userId))
-      .run();
-    const { token } = createSession(db, userId, 'INITIAL_PASSWORD_CHANGE');
+      .where(eq(users.id, userId));
+    const { token } = await createSession(db, userId, 'INITIAL_PASSWORD_CHANGE');
 
     const response = await post(changeInitialPassword, '/api/auth/change-initial-password', token, {
       newPassword: NEXT,
@@ -194,7 +191,7 @@ describe('password routes preserve credentials after CAPTCHA refusal (SEC-44)', 
         new Response(JSON.stringify({ success: false, 'error-codes': ['timeout-or-duplicate'] })),
       );
     vi.stubGlobal('fetch', fetchStub);
-    const { token } = createSession(db, userId, 'FULLY_AUTHENTICATED');
+    const { token } = await createSession(db, userId, 'FULLY_AUTHENTICATED');
 
     const first = await post(
       changePassword,
@@ -209,7 +206,7 @@ describe('password routes preserve credentials after CAPTCHA refusal (SEC-44)', 
       ?.split(';')[0]
       ?.split('=')[1];
     expect(nextToken).toBeTruthy();
-    const afterFirst = credentials();
+    const afterFirst = await credentials();
     vi.mocked(verifyPassword).mockClear();
 
     const replay = await post(changePassword, '/api/auth/change-password', nextToken as string, {
@@ -222,7 +219,7 @@ describe('password routes preserve credentials after CAPTCHA refusal (SEC-44)', 
     expect(replay.status).toBe(403);
     expect((await replay.json()).error.code).toBe('CAPTCHA_FAILED');
     expect(verifyPassword).not.toHaveBeenCalled();
-    expect(credentials()).toStrictEqual(afterFirst);
+    expect(await credentials()).toStrictEqual(afterFirst);
     expect(fetchStub).toHaveBeenCalledTimes(2);
   });
 
@@ -244,7 +241,7 @@ describe('password routes preserve credentials after CAPTCHA refusal (SEC-44)', 
         ),
     );
     vi.stubGlobal('fetch', fetchStub);
-    const { token } = createSession(db, userId, 'FULLY_AUTHENTICATED');
+    const { token } = await createSession(db, userId, 'FULLY_AUTHENTICATED');
 
     const response = await post(
       changePassword,
@@ -270,8 +267,8 @@ describe('password routes preserve credentials after CAPTCHA refusal (SEC-44)', 
         throw new DOMException('timed out', 'TimeoutError');
       }),
     );
-    const before = credentials();
-    const { token } = createSession(db, userId, 'FULLY_AUTHENTICATED');
+    const before = await credentials();
+    const { token } = await createSession(db, userId, 'FULLY_AUTHENTICATED');
 
     const response = await post(
       changePassword,
@@ -283,7 +280,7 @@ describe('password routes preserve credentials after CAPTCHA refusal (SEC-44)', 
     expect(response.status).toBe(503);
     expect((await response.json()).error.code).toBe('CAPTCHA_UNAVAILABLE');
     expect(verifyPassword).not.toHaveBeenCalled();
-    expect(credentials()).toStrictEqual(before);
+    expect(await credentials()).toStrictEqual(before);
   });
 
   it('accepts the internal proof shape when the Turnstile fallback circuit is open', async () => {
@@ -294,12 +291,12 @@ describe('password routes preserve credentials after CAPTCHA refusal (SEC-44)', 
     for (let count = 0; count < CAPTCHA_FALLBACK_FAILURE_THRESHOLD; count++) {
       observeTurnstileResult('change-password', process.env, now, unavailable);
     }
-    const issued = issueInternalChallenge(
+    const issued = await issueInternalChallenge(
       db,
       { purpose: 'change-password', ipKey: 'unknown', now },
       process.env,
     );
-    const { token } = createSession(db, userId, 'FULLY_AUTHENTICATED');
+    const { token } = await createSession(db, userId, 'FULLY_AUTHENTICATED');
 
     const response = await post(changePassword, '/api/auth/change-password', token, {
       ...valid(),

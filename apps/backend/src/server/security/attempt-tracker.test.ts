@@ -1,10 +1,10 @@
+import { createTestDb as createDb } from '../../../../../tests/helpers/postgres';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createMigratedDb } from '../db/__fixtures__/test-db';
-import { createDb } from '../db/connection';
-import { runMigrations } from '../db/migrate';
+
 import { loginAttempts, securityEvents } from '../db/schema';
 import { setClockForTests } from '../time/clock';
 import {
@@ -40,96 +40,95 @@ afterEach(() => {
 });
 
 describe('persistent credential-attempt tracker', () => {
-  it('reserves synchronously, locks on the fifth resolved failure and keeps append-only rows', () => {
-    const db = createMigratedDb();
+  it('reserves synchronously, locks on the fifth resolved failure and keeps append-only rows', async () => {
+    const db = await createMigratedDb();
 
     for (let count = 1; count <= 5; count++) {
-      const reservation = reserveCredentialAttempt(db, input());
+      const reservation = await reserveCredentialAttempt(db, input());
       expect(reservation.status).toBe('reserved');
       if (reservation.status !== 'reserved') throw new Error('expected reservation');
-      const result = resolveAttempt(db, reservation.attemptId, 'FAILED', context());
+      const result = await resolveAttempt(db, reservation.attemptId, 'FAILED', context());
       expect(result.lockedUntil).toStrictEqual(
         count === 5 ? new Date('2026-03-10T12:15:00.000Z') : undefined,
       );
     }
 
-    expect(reserveCredentialAttempt(db, input())).toStrictEqual({
+    expect(await reserveCredentialAttempt(db, input())).toStrictEqual({
       status: 'locked',
       lockedUntil: new Date('2026-03-10T12:15:00.000Z'),
     });
-    expect(db.select().from(loginAttempts).all()).toHaveLength(5);
+    expect(await db.select().from(loginAttempts)).toHaveLength(5);
   });
 
-  it('uses SUCCESS and CLEARED rows as reset boundaries, even at the same clock tick', () => {
-    const db = createMigratedDb();
-    const fail = () => {
-      const reservation = reserveCredentialAttempt(db, input());
+  it('uses SUCCESS and CLEARED rows as reset boundaries, even at the same clock tick', async () => {
+    const db = await createMigratedDb();
+    const fail = async () => {
+      const reservation = await reserveCredentialAttempt(db, input());
       if (reservation.status !== 'reserved') throw new Error('expected reservation');
-      resolveAttempt(db, reservation.attemptId, 'FAILED', context());
+      await resolveAttempt(db, reservation.attemptId, 'FAILED', context());
     };
-    for (let count = 0; count < 4; count++) fail();
+    for (let count = 0; count < 4; count++) await fail();
 
-    const success = reserveCredentialAttempt(db, input());
+    const success = await reserveCredentialAttempt(db, input());
     if (success.status !== 'reserved') throw new Error('expected reservation');
-    resolveAttempt(db, success.attemptId, 'SUCCESS', context());
-    for (let count = 0; count < 4; count++) fail();
-    clearAccount(db, 'admin', T0);
+    await resolveAttempt(db, success.attemptId, 'SUCCESS', context());
+    for (let count = 0; count < 4; count++) await fail();
+    await clearAccount(db, 'admin', T0);
 
-    expect(reserveCredentialAttempt(db, input()).status).toBe('reserved');
-    expect(db.select().from(loginAttempts).all().at(-2)).toMatchObject({
+    expect((await reserveCredentialAttempt(db, input())).status).toBe('reserved');
+    expect((await db.select().from(loginAttempts)).at(-2)).toMatchObject({
       kind: 'MARKER',
       outcome: 'CLEARED',
     });
   });
 
-  it('SEC-59: preserves an active lock after closing and reopening the database', () => {
+  it('SEC-59: preserves an active lock after closing and reopening the database', async () => {
     const directory = mkdtempSync(path.join(tmpdir(), 'securedesk-lock-'));
     temporaryDirectories.push(directory);
     const databasePath = path.join(directory, 'test.sqlite');
-    const first = createDb(databasePath);
-    runMigrations(first);
+    const first = await createDb(databasePath);
     for (let count = 0; count < 5; count++) {
-      const reservation = reserveCredentialAttempt(first, input());
+      const reservation = await reserveCredentialAttempt(first, input());
       if (reservation.status !== 'reserved') throw new Error('expected reservation');
-      resolveAttempt(first, reservation.attemptId, 'FAILED', context());
+      await resolveAttempt(first, reservation.attemptId, 'FAILED', context());
     }
-    first.$client.close();
+    await first.$client.end();
 
-    const reopened = createDb(databasePath);
-    expect(reserveCredentialAttempt(reopened, input())).toMatchObject({
+    const reopened = await createDb(databasePath);
+    expect(await reserveCredentialAttempt(reopened, input())).toMatchObject({
       status: 'locked',
       lockedUntil: new Date('2026-03-10T12:15:00.000Z'),
     });
-    reopened.$client.close();
+    await reopened.$client.end();
   });
 });
 
 describe('persistent address-attempt tracker', () => {
-  const fail = (
-    db: ReturnType<typeof createMigratedDb>,
+  const fail = async (
+    db: Awaited<ReturnType<typeof createMigratedDb>>,
     login: string,
     ipKey: string,
     now = T0,
   ) => {
-    const reservation = reserveCredentialAttempt(db, {
+    const reservation = await reserveCredentialAttempt(db, {
       loginNormalized: login,
       ipKey,
       now,
       maxAttempts: 5,
     });
     if (reservation.status !== 'reserved') throw new Error('expected reservation');
-    resolveAttempt(db, reservation.attemptId, 'FAILED', {
+    await resolveAttempt(db, reservation.attemptId, 'FAILED', {
       ...context(now),
       sprayingDistinctLoginThreshold: 8,
     });
   };
 
-  it('SEC-55: blocks after 20 failures across distinct logins and leaves another address alone', () => {
-    const db = createMigratedDb();
-    for (let count = 0; count < 20; count++) fail(db, `login-${count}`, '203.0.113.7');
+  it('SEC-55: blocks after 20 failures across distinct logins and leaves another address alone', async () => {
+    const db = await createMigratedDb();
+    for (let count = 0; count < 20; count++) await fail(db, `login-${count}`, '203.0.113.7');
 
     expect(
-      checkIpBlock(db, {
+      await checkIpBlock(db, {
         ipKey: '203.0.113.7',
         now: T0,
         limit: 20,
@@ -141,7 +140,7 @@ describe('persistent address-attempt tracker', () => {
       lockedUntil: new Date('2026-03-10T12:15:00.000Z'),
     });
     expect(
-      checkIpBlock(db, {
+      await checkIpBlock(db, {
         ipKey: '203.0.113.8',
         now: T0,
         limit: 20,
@@ -150,30 +149,32 @@ describe('persistent address-attempt tracker', () => {
     ).toBeUndefined();
   });
 
-  it('counts CAPTCHA and honeypot failures, ignores successful logins, and an IP clear resets it', () => {
-    const db = createMigratedDb();
-    for (let count = 0; count < 18; count++) fail(db, `success-${count}`, '203.0.113.7');
+  it('counts CAPTCHA and honeypot failures, ignores successful logins, and an IP clear resets it', async () => {
+    const db = await createMigratedDb();
+    for (let count = 0; count < 18; count++) await fail(db, `success-${count}`, '203.0.113.7');
 
-    const success = reserveCredentialAttempt(db, {
+    const success = await reserveCredentialAttempt(db, {
       ...input(),
       loginNormalized: 'successful-login',
     });
     if (success.status !== 'reserved') throw new Error('expected reservation');
-    resolveAttempt(db, success.attemptId, 'SUCCESS', context());
-    recordIpFailure(db, { ipKey: '203.0.113.7', kind: 'CAPTCHA', now: T0 });
-    recordIpFailure(db, { ipKey: '203.0.113.7', kind: 'HONEYPOT', now: T0 });
+    await resolveAttempt(db, success.attemptId, 'SUCCESS', context());
+    await recordIpFailure(db, { ipKey: '203.0.113.7', kind: 'CAPTCHA', now: T0 });
+    await recordIpFailure(db, { ipKey: '203.0.113.7', kind: 'HONEYPOT', now: T0 });
 
     expect(
-      checkIpBlock(db, {
-        ipKey: '203.0.113.7',
-        now: T0,
-        limit: 20,
-        requestId: 'blocked-request',
-      })?.failedAttempts,
+      (
+        await checkIpBlock(db, {
+          ipKey: '203.0.113.7',
+          now: T0,
+          limit: 20,
+          requestId: 'blocked-request',
+        })
+      )?.failedAttempts,
     ).toBe(20);
-    clearIpBlock(db, '203.0.113.7', T0);
+    await clearIpBlock(db, '203.0.113.7', T0);
     expect(
-      checkIpBlock(db, {
+      await checkIpBlock(db, {
         ipKey: '203.0.113.7',
         now: T0,
         limit: 20,
@@ -182,49 +183,44 @@ describe('persistent address-attempt tracker', () => {
     ).toBeUndefined();
   });
 
-  it('SEC-57: records exactly one spraying event for an address in each five-minute bucket', () => {
-    const db = createMigratedDb();
-    for (let count = 0; count < 9; count++) fail(db, `spray-${count}`, '203.0.113.7');
+  it('SEC-57: records exactly one spraying event for an address in each five-minute bucket', async () => {
+    const db = await createMigratedDb();
+    for (let count = 0; count < 9; count++) await fail(db, `spray-${count}`, '203.0.113.7');
 
     expect(
-      db
-        .select()
-        .from(securityEvents)
-        .all()
-        .filter((event) => event.type === 'PASSWORD_SPRAYING_SUSPECTED'),
+      (await db.select().from(securityEvents)).filter(
+        (event) => event.type === 'PASSWORD_SPRAYING_SUSPECTED',
+      ),
     ).toHaveLength(1);
 
     const nextBucket = new Date(T0.getTime() + 5 * 60 * 1000);
     setClockForTests({ now: () => nextBucket });
-    fail(db, 'spray-next-bucket', '203.0.113.7', nextBucket);
+    await fail(db, 'spray-next-bucket', '203.0.113.7', nextBucket);
 
     expect(
-      db
-        .select()
-        .from(securityEvents)
-        .all()
-        .filter((event) => event.type === 'PASSWORD_SPRAYING_SUSPECTED'),
+      (await db.select().from(securityEvents)).filter(
+        (event) => event.type === 'PASSWORD_SPRAYING_SUSPECTED',
+      ),
     ).toHaveLength(2);
   });
 
-  it('SEC-59: preserves an address block after closing and reopening the database', () => {
+  it('SEC-59: preserves an address block after closing and reopening the database', async () => {
     const directory = mkdtempSync(path.join(tmpdir(), 'securedesk-ip-block-'));
     temporaryDirectories.push(directory);
     const databasePath = path.join(directory, 'test.sqlite');
-    const first = createDb(databasePath);
-    runMigrations(first);
-    for (let count = 0; count < 20; count++) fail(first, `login-${count}`, '203.0.113.7');
-    first.$client.close();
+    const first = await createDb(databasePath);
+    for (let count = 0; count < 20; count++) await fail(first, `login-${count}`, '203.0.113.7');
+    await first.$client.end();
 
-    const reopened = createDb(databasePath);
+    const reopened = await createDb(databasePath);
     expect(
-      checkIpBlock(reopened, {
+      await checkIpBlock(reopened, {
         ipKey: '203.0.113.7',
         now: T0,
         limit: 20,
         requestId: 'after-restart',
       }),
     ).toMatchObject({ failedAttempts: 20 });
-    reopened.$client.close();
+    await reopened.$client.end();
   });
 });

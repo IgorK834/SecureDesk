@@ -71,8 +71,8 @@ export function decryptTotpSecret(envelope: string): string {
   ]).toString('utf8');
 }
 
-function activeUser(db: AppDb, userId: string): UserRow {
-  const user = db.select().from(users).where(eq(users.id, userId)).get();
+async function activeUser(db: AppDb, userId: string): Promise<UserRow> {
+  const user = (await db.select().from(users).where(eq(users.id, userId)))[0];
   if (!user || user.deletedAt || user.isBlocked) throw new UnauthorizedError();
   return user;
 }
@@ -106,8 +106,12 @@ async function checkCode(
   return { valid: false, reason: replay ? 'REPLAYED_CODE' : 'INVALID_CODE' };
 }
 
-function recordChallengeFailure(db: AppDb, audit: AuditContext, reason: ChallengeFailure): void {
-  audit.record(
+async function recordChallengeFailure(
+  db: AppDb,
+  audit: AuditContext,
+  reason: ChallengeFailure,
+): Promise<void> {
+  await audit.record(
     db,
     {
       action: 'AUTH_TOTP_CHALLENGE',
@@ -118,21 +122,24 @@ function recordChallengeFailure(db: AppDb, audit: AuditContext, reason: Challeng
   );
 }
 
-export function beginTotpEnrollment(db: AppDb, session: SessionInfo): { otpauthUri: string } {
-  const user = activeUser(db, session.userId);
+export async function beginTotpEnrollment(
+  db: AppDb,
+  session: SessionInfo,
+): Promise<{ otpauthUri: string }> {
+  const user = await activeUser(db, session.userId);
   if (user.totpEnabledAt) throw alreadyEnabled();
 
   const secret = generateSecret();
   const encrypted = encryptTotpSecret(secret);
-  db.update(users)
+  await db
+    .update(users)
     .set({
       totpSecretEncrypted: encrypted,
       totpEnabledAt: null,
       totpLastUsedStep: null,
       updatedAt: clock.now(),
     })
-    .where(eq(users.id, user.id))
-    .run();
+    .where(eq(users.id, user.id));
 
   return { otpauthUri: generateURI({ issuer: ISSUER, label: user.login, secret }) };
 }
@@ -143,7 +150,7 @@ export async function confirmTotpEnrollment(
   code: string,
   audit: AuditContext = systemAudit(),
 ): Promise<void> {
-  const user = activeUser(db, session.userId);
+  const user = await activeUser(db, session.userId);
   if (user.totpEnabledAt) throw alreadyEnabled();
   const result = await checkCode(user, code);
   if (!result.valid) throw invalidCode();
@@ -151,24 +158,23 @@ export async function confirmTotpEnrollment(
   const now = clock.now();
   const encrypted = user.totpSecretEncrypted;
   if (!encrypted) throw notEnrolled();
-  db.transaction(
-    (tx) => {
-      const changed = tx
-        .update(users)
-        .set({ totpEnabledAt: now, totpLastUsedStep: result.timeStep, updatedAt: now })
-        .where(
-          and(
-            eq(users.id, user.id),
-            isNull(users.totpEnabledAt),
-            eq(users.totpSecretEncrypted, encrypted),
-          ),
-        )
-        .run().changes;
-      if (changed === 0) throw alreadyEnabled();
-      audit.record(tx, { action: 'TOTP_ENROLLED', outcome: 'SUCCESS', details: {} });
-    },
-    { behavior: 'immediate' },
-  );
+  await db.transaction(async (tx) => {
+    const changed =
+      (
+        await tx
+          .update(users)
+          .set({ totpEnabledAt: now, totpLastUsedStep: result.timeStep, updatedAt: now })
+          .where(
+            and(
+              eq(users.id, user.id),
+              isNull(users.totpEnabledAt),
+              eq(users.totpSecretEncrypted, encrypted),
+            ),
+          )
+      ).rowCount ?? 0;
+    if (changed === 0) throw alreadyEnabled();
+    await audit.record(tx, { action: 'TOTP_ENROLLED', outcome: 'SUCCESS', details: {} });
+  });
 }
 
 export async function completeTotpChallenge(
@@ -183,46 +189,45 @@ export async function completeTotpChallenge(
     TOTP_ATTEMPT_WINDOW_MS,
   );
   if (!decision.allowed) {
-    recordChallengeFailure(db, audit, 'RATE_LIMITED');
+    await recordChallengeFailure(db, audit, 'RATE_LIMITED');
     throw new ApiError(429, 'RATE_LIMITED', 'Zbyt wiele prób. Spróbuj ponownie później', {
       retryAfterSeconds: decision.retryAfterSeconds,
     });
   }
 
-  const user = activeUser(db, session.userId);
+  const user = await activeUser(db, session.userId);
   if (!user.totpEnabledAt || !user.totpSecretEncrypted) throw new UnauthorizedError();
   const result = await checkCode(user, code, true);
   if (!result.valid) {
     windows.record(`session:${session.id}`, TOTP_ATTEMPT_WINDOW_MS);
-    recordChallengeFailure(db, audit, result.reason);
+    await recordChallengeFailure(db, audit, result.reason);
     throw invalidCode();
   }
 
-  const created = db.transaction(
-    (tx) => {
-      const changed = tx
-        .update(users)
-        .set({ totpLastUsedStep: result.timeStep, updatedAt: clock.now() })
-        .where(
-          and(
-            eq(users.id, user.id),
-            isNotNull(users.totpEnabledAt),
-            user.totpLastUsedStep === null
-              ? isNull(users.totpLastUsedStep)
-              : eq(users.totpLastUsedStep, user.totpLastUsedStep),
-          ),
-        )
-        .run().changes;
-      if (changed === 0) return undefined;
-      revokeSession(tx, session.id);
-      const sessionAfterChallenge = createSession(tx, user.id, 'FULLY_AUTHENTICATED');
-      audit.record(tx, { action: 'AUTH_TOTP_CHALLENGE', outcome: 'SUCCESS', details: {} });
-      return sessionAfterChallenge;
-    },
-    { behavior: 'immediate' },
-  );
+  const created = await db.transaction(async (tx) => {
+    const changed =
+      (
+        await tx
+          .update(users)
+          .set({ totpLastUsedStep: result.timeStep, updatedAt: clock.now() })
+          .where(
+            and(
+              eq(users.id, user.id),
+              isNotNull(users.totpEnabledAt),
+              user.totpLastUsedStep === null
+                ? isNull(users.totpLastUsedStep)
+                : eq(users.totpLastUsedStep, user.totpLastUsedStep),
+            ),
+          )
+      ).rowCount ?? 0;
+    if (changed === 0) return undefined;
+    await revokeSession(tx, session.id);
+    const sessionAfterChallenge = await createSession(tx, user.id, 'FULLY_AUTHENTICATED');
+    await audit.record(tx, { action: 'AUTH_TOTP_CHALLENGE', outcome: 'SUCCESS', details: {} });
+    return sessionAfterChallenge;
+  });
   if (!created) {
-    recordChallengeFailure(db, audit, 'INVALID_CODE');
+    await recordChallengeFailure(db, audit, 'INVALID_CODE');
     throw invalidCode();
   }
   return created;
@@ -235,7 +240,7 @@ export async function disableTotp(
   code: string,
   audit: AuditContext = systemAudit(),
 ): Promise<void> {
-  const user = activeUser(db, session.userId);
+  const user = await activeUser(db, session.userId);
   if (!user.totpEnabledAt || !user.totpSecretEncrypted) throw notEnrolled();
   if (!(await verifyPassword(user.passwordHash, currentPassword))) {
     throw new ApiError(400, 'CURRENT_PASSWORD_INCORRECT', 'Obecne hasło jest niepoprawne');
@@ -246,29 +251,28 @@ export async function disableTotp(
   const encrypted = user.totpSecretEncrypted;
   if (!encrypted) throw notEnrolled();
   const now = clock.now();
-  db.transaction(
-    (tx) => {
-      const changed = tx
-        .update(users)
-        .set({
-          totpSecretEncrypted: null,
-          totpEnabledAt: null,
-          totpLastUsedStep: null,
-          updatedAt: now,
-        })
-        .where(
-          and(
-            eq(users.id, user.id),
-            isNotNull(users.totpEnabledAt),
-            eq(users.totpSecretEncrypted, encrypted),
-          ),
-        )
-        .run().changes;
-      if (changed === 0) throw notEnrolled();
-      audit.record(tx, { action: 'TOTP_DISABLED', outcome: 'SUCCESS', details: {} });
-    },
-    { behavior: 'immediate' },
-  );
+  await db.transaction(async (tx) => {
+    const changed =
+      (
+        await tx
+          .update(users)
+          .set({
+            totpSecretEncrypted: null,
+            totpEnabledAt: null,
+            totpLastUsedStep: null,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(users.id, user.id),
+              isNotNull(users.totpEnabledAt),
+              eq(users.totpSecretEncrypted, encrypted),
+            ),
+          )
+      ).rowCount ?? 0;
+    if (changed === 0) throw notEnrolled();
+    await audit.record(tx, { action: 'TOTP_DISABLED', outcome: 'SUCCESS', details: {} });
+  });
 }
 
 export function resetTotpRateLimiterForTests(): void {

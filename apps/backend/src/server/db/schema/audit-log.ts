@@ -1,15 +1,15 @@
 import { sql } from 'drizzle-orm';
-import { check, index, integer, sqliteTable, text } from 'drizzle-orm/sqlite-core';
+import { bigint, check, index, pgTable, text, uuid } from 'drizzle-orm/pg-core';
 import { users } from './users';
 
-export const auditLog = sqliteTable(
+export const auditLog = pgTable(
   'audit_log',
   {
-    seq: integer('seq').primaryKey({ autoIncrement: true }),
-    id: text('id').notNull().unique(),
+    seq: bigint('seq', { mode: 'number' }).primaryKey().generatedAlwaysAsIdentity(),
+    id: uuid('id').notNull().unique(),
     occurredAt: text('occurred_at').notNull(),
     actorType: text('actor_type', { enum: ['USER', 'ANONYMOUS', 'SYSTEM'] }).notNull(),
-    actorUserId: text('actor_user_id').references(() => users.id),
+    actorUserId: uuid('actor_user_id').references(() => users.id),
     actorLogin: text('actor_login'),
     subjectLogin: text('subject_login'),
     subjectRef: text('subject_ref'),

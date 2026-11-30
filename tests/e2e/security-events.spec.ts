@@ -1,24 +1,13 @@
-import Database from 'better-sqlite3';
+import { withE2eDatabase } from './database';
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
-import {
-  E2E_DATABASE_PATH,
-  MODULE_2_EVIDENCE_DIR,
-  credentials,
-  login,
-  submitLogin,
-} from './helpers';
+import { MODULE_2_EVIDENCE_DIR, credentials, login, submitLogin } from './helpers';
 
 test('SEC-58: an administrator reviews and acknowledges a trap alert while other roles are refused', async ({
   browser,
   page,
 }) => {
-  const database = new Database(E2E_DATABASE_PATH);
-  try {
-    database.prepare('DELETE FROM security_events').run();
-  } finally {
-    database.close();
-  }
+  await withE2eDatabase((client) => client.query('DELETE FROM security_events'));
 
   await login(page, credentials().admin);
   await expect(page.getByRole('link', { name: 'Security events', exact: true })).toBeVisible();

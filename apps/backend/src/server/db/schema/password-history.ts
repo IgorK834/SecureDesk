@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { index, integer, sqliteTable, text } from 'drizzle-orm/sqlite-core';
+import { index, pgTable, text, timestamp, uuid } from 'drizzle-orm/pg-core';
 import { clock } from '../../time/clock';
 import { users } from './users';
 
@@ -7,17 +7,17 @@ import { users } from './users';
  * Previously used regular-password hashes, kept only to reject reuse. Hashes only: there is
  * no column that could hold an old password in plaintext.
  */
-export const passwordHistory = sqliteTable(
+export const passwordHistory = pgTable(
   'password_history',
   {
-    id: text('id')
+    id: uuid('id')
       .primaryKey()
       .$defaultFn(() => randomUUID()),
-    userId: text('user_id')
+    userId: uuid('user_id')
       .notNull()
       .references(() => users.id),
     passwordHash: text('password_hash').notNull(),
-    createdAt: integer('created_at', { mode: 'timestamp_ms' })
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' })
       .notNull()
       .$defaultFn(() => clock.now()),
   },

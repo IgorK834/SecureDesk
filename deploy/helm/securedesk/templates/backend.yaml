@@ -29,7 +29,10 @@ spec:
           imagePullPolicy: {{ .Values.images.pullPolicy }}
           command: [sh, -ec, 'npm run db:migrate && NODE_ENV=production npm run db:seed']
           envFrom:
-            {{- include "securedesk.appEnv" . | nindent 12 }}
+            - configMapRef:
+                name: {{ .Release.Name }}-config
+            - secretRef:
+                name: {{ required "existingMigratorSecret is required" .Values.existingMigratorSecret }}
           securityContext:
             {{- include "securedesk.securityContext" . | nindent 12 }}
           volumeMounts:

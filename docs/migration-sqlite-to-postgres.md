@@ -2,8 +2,7 @@
 
 The local PostgreSQL instance has separate bootstrap, schema migration and application roles. The
 importer creates the PostgreSQL schema, copies development or demo rows and verifies the audit chain.
-The API and its existing test suites still use SQLite until the asynchronous database-layer port.
-Keep the imported database separate and repeat the import into an empty database for cutover.
+The API uses PostgreSQL through the application role. SQLite remains supported as an import source.
 
 ## Prepare the target
 
@@ -46,8 +45,10 @@ from mutation and preserve the built-in `ADMIN` account.
    snapshot, applies pending legacy migrations to that snapshot and checks every table for column
    parity. It preserves legacy audit sequence numbers and hashes, verifies the chain on both sides,
    then adds one `DATA_IMPORTED` entry. A validation error rolls back the data transaction.
-4. Keep the original SQLite database and anchor until the eventual application cutover has been
-   verified. `npm run db:down` stops the PostgreSQL service and retains its volume.
+4. Set `DATABASE_URL` in the application's environment to the application role on the imported
+   database. Verify `/api/health` and the audit chain before directing traffic to the new deployment.
+   Keep the original SQLite database and anchor. `npm run db:down` stops the local PostgreSQL
+   service and retains its volume.
 
 The importer refuses a target with application rows. For a trial import, use a fresh PostgreSQL
-database. The original SQLite file remains available to the existing API if a trial fails.
+database.

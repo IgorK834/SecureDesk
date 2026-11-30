@@ -25,10 +25,10 @@ setUpSharedTestDb();
 const fakeClock = new FakeClock(T0);
 let userId: string;
 
-beforeEach(() => {
+beforeEach(async () => {
   fakeClock.set(T0);
   fakeClock.install();
-  userId = insertUser(db, { login: 'employee1' });
+  userId = await insertUser(db, { login: 'employee1' });
   vi.spyOn(console, 'info').mockImplementation(() => undefined);
 });
 
@@ -37,13 +37,14 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-const requestFor = (path: string, method: string, token?: string) => {
+const requestFor = async (path: string, method: string, token?: string) => {
   const session = token
-    ? db
-        .select()
-        .from(sessions)
-        .where(eq(sessions.tokenHash, hashSessionToken(token)))
-        .get()
+    ? (
+        await db
+          .select()
+          .from(sessions)
+          .where(eq(sessions.tokenHash, hashSessionToken(token)))
+      )[0]
     : undefined;
   return new NextRequest(`http://localhost:3000${path}`, {
     method,
@@ -54,14 +55,15 @@ const requestFor = (path: string, method: string, token?: string) => {
     },
   });
 };
-const logout = (token?: string) => POST(requestFor('/api/auth/logout', 'POST', token));
-const whoAmI = (token: string) => me(requestFor('/api/auth/me', 'GET', token));
+const logout = async (token?: string) => POST(await requestFor('/api/auth/logout', 'POST', token));
+const whoAmI = async (token: string) => me(await requestFor('/api/auth/me', 'GET', token));
 
-const open = (stage: AuthStage = 'FULLY_AUTHENTICATED') => createSession(db, userId, stage);
+const open = async (stage: AuthStage = 'FULLY_AUTHENTICATED') =>
+  await createSession(db, userId, stage);
 
 describe('POST /api/auth/logout', () => {
   it('returns 204 with an empty body', async () => {
-    const { token } = open();
+    const { token } = await open();
 
     const response = await logout(token);
 
@@ -71,18 +73,18 @@ describe('POST /api/auth/logout', () => {
   });
 
   it('revokes the session in the database, so a copied cookie is dead (SEC-21)', async () => {
-    const { token, session } = open();
+    const { token, session } = await open();
 
     await logout(token);
 
-    const row = db.select().from(sessions).where(eq(sessions.id, session.id)).get();
+    const row = (await db.select().from(sessions).where(eq(sessions.id, session.id)))[0];
     expect(row?.revokedAt).toStrictEqual(T0);
     expect(row?.tokenHash).toBe(hashSessionToken(token));
-    expect(resolveSession(db, token)).toBeNull();
+    expect(await resolveSession(db, token)).toBeNull();
   });
 
   it('makes the old token fail on /api/auth/me', async () => {
-    const { token } = open();
+    const { token } = await open();
     expect((await whoAmI(token)).status).toBe(200);
 
     await logout(token);
@@ -93,7 +95,7 @@ describe('POST /api/auth/logout', () => {
   });
 
   it('clears the cookie in the browser: empty value, Max-Age=0, same HttpOnly/Secure/Lax/Path=/ attributes', async () => {
-    const { token } = open();
+    const { token } = await open();
 
     const response = await logout(token);
 
@@ -116,22 +118,22 @@ describe('POST /api/auth/logout', () => {
   });
 
   it('ends only the caller’s session, not the same user’s other devices', async () => {
-    const thisDevice = open();
-    const otherDevice = open();
+    const thisDevice = await open();
+    const otherDevice = await open();
 
     await logout(thisDevice.token);
 
-    expect(resolveSession(db, otherDevice.token)).not.toBeNull();
+    expect(await resolveSession(db, otherDevice.token)).not.toBeNull();
   });
 
   it.each<AuthStage>(['INITIAL_PASSWORD_CHANGE', 'PASSWORD_EXPIRED'])(
     'lets a %s session sign out, so a user who must change the password can still leave',
     async (stage) => {
-      const { token } = open(stage);
+      const { token } = await open(stage);
 
       expect((await logout(token)).status).toBe(204);
 
-      expect(resolveSession(db, token)).toBeNull();
+      expect(await resolveSession(db, token)).toBeNull();
     },
   );
 
@@ -148,14 +150,14 @@ describe('POST /api/auth/logout', () => {
   });
 
   it('answers 401 AUTH_REQUIRED when the session is already revoked, so a second logout is not a silent success', async () => {
-    const { token, session } = open();
-    revokeSession(db, session.id);
+    const { token, session } = await open();
+    await revokeSession(db, session.id);
 
     expect((await logout(token)).status).toBe(401);
   });
 
   it('writes no token to the log, only an event name and a request id', async () => {
-    const { token } = open();
+    const { token } = await open();
     const output = captureOutput();
 
     await logout(token);

@@ -34,41 +34,36 @@ export function lokiPushEndpoint(value = process.env.LOKI_PUSH_URL): URL | null 
   return url;
 }
 
-function claim(db: AppDb, endpoint: URL, owner: string) {
+async function claim(db: AppDb, endpoint: URL, owner: string) {
   const destination = createHash('sha256').update(endpoint.href).digest('hex');
-  return db.transaction(
-    (tx) => {
-      tx.insert(lokiShipCursor)
-        .values({ id: 1, destination, lastSeq: 0, lastHash: GENESIS_HASH })
-        .onConflictDoNothing()
-        .run();
-      const cursor = tx.select().from(lokiShipCursor).where(singleton).get()!;
-      if (cursor.destination !== destination)
-        throw new Error('The Loki destination differs from the stored cursor.');
-      if (cursor.leaseUntil > Date.now()) return null;
-      if (cursor.lastSeq > 0) {
-        const local = tx
+  return await db.transaction(async (tx) => {
+    await tx
+      .insert(lokiShipCursor)
+      .values({ id: 1, destination, lastSeq: 0, lastHash: GENESIS_HASH })
+      .onConflictDoNothing();
+    const cursor = (await tx.select().from(lokiShipCursor).where(singleton))[0]!;
+    if (cursor.destination !== destination)
+      throw new Error('The Loki destination differs from the stored cursor.');
+    if (cursor.leaseUntil > Date.now()) return null;
+    if (cursor.lastSeq > 0) {
+      const local = (
+        await tx
           .select({ hash: auditLog.entryHash })
           .from(auditLog)
           .where(eq(auditLog.seq, cursor.lastSeq))
-          .get();
-        if (local?.hash !== cursor.lastHash)
-          throw new Error('The audit log differs from the acknowledged Loki prefix.');
-      }
-      tx.update(lokiShipCursor)
-        .set({ leaseOwner: owner, leaseUntil: Date.now() + leaseMs })
-        .where(singleton)
-        .run();
-      const head = tx
-        .select({ seq: auditLog.seq })
-        .from(auditLog)
-        .orderBy(desc(auditLog.seq))
-        .limit(1)
-        .get();
-      return { lastSeq: cursor.lastSeq, lastHash: cursor.lastHash, head: head?.seq ?? 0 };
-    },
-    { behavior: 'immediate' },
-  );
+      )[0];
+      if (local?.hash !== cursor.lastHash)
+        throw new Error('The audit log differs from the acknowledged Loki prefix.');
+    }
+    await tx
+      .update(lokiShipCursor)
+      .set({ leaseOwner: owner, leaseUntil: Date.now() + leaseMs })
+      .where(singleton);
+    const head = (
+      await tx.select({ seq: auditLog.seq }).from(auditLog).orderBy(desc(auditLog.seq)).limit(1)
+    )[0];
+    return { lastSeq: cursor.lastSeq, lastHash: cursor.lastHash, head: head?.seq ?? 0 };
+  });
 }
 
 export async function shipAuditToLoki(
@@ -81,7 +76,7 @@ export async function shipAuditToLoki(
   const endpoint = lokiPushEndpoint();
   if (!endpoint) return { status: 'disabled', shipped: 0 };
   const owner = randomUUID();
-  const cursor = claim(db, endpoint, owner);
+  const cursor = await claim(db, endpoint, owner);
   if (!cursor) return { status: 'busy', shipped: 0 };
 
   let { lastSeq, lastHash } = cursor;
@@ -89,22 +84,22 @@ export async function shipAuditToLoki(
   const ownsLease = and(singleton, eq(lokiShipCursor.leaseOwner, owner));
   try {
     while (lastSeq < cursor.head) {
-      if (
-        !db
-          .update(lokiShipCursor)
-          .set({ leaseUntil: Date.now() + leaseMs })
-          .where(ownsLease)
-          .run().changes
-      ) {
+      if (!(
+        (
+          await db
+            .update(lokiShipCursor)
+            .set({ leaseUntil: Date.now() + leaseMs })
+            .where(ownsLease)
+        ).rowCount ?? 0
+      )) {
         throw new Error('The Loki shipping lease expired.');
       }
-      const rows = db
+      const rows = await db
         .select()
         .from(auditLog)
         .where(and(gt(auditLog.seq, lastSeq), lte(auditLog.seq, cursor.head)))
         .orderBy(asc(auditLog.seq))
-        .limit(batchSize)
-        .all();
+        .limit(batchSize);
       let previous = lastHash;
       let expectedSeq = lastSeq + 1;
       const values = rows.map((row) => {
@@ -136,13 +131,14 @@ export async function shipAuditToLoki(
       if (!response.ok || response.status === 260)
         throw new Error('Loki did not acknowledge the batch.');
 
-      if (
-        !db
-          .update(lokiShipCursor)
-          .set({ lastSeq: last.seq, lastHash: last.entryHash })
-          .where(ownsLease)
-          .run().changes
-      ) {
+      if (!(
+        (
+          await db
+            .update(lokiShipCursor)
+            .set({ lastSeq: last.seq, lastHash: last.entryHash })
+            .where(ownsLease)
+        ).rowCount ?? 0
+      )) {
         throw new Error('The Loki shipping lease expired after delivery.');
       }
       lastSeq = last.seq;
@@ -151,7 +147,7 @@ export async function shipAuditToLoki(
     }
     return { status: 'complete', shipped };
   } finally {
-    db.update(lokiShipCursor).set({ leaseOwner: null, leaseUntil: 0 }).where(ownsLease).run();
+    await db.update(lokiShipCursor).set({ leaseOwner: null, leaseUntil: 0 }).where(ownsLease);
   }
 }
 

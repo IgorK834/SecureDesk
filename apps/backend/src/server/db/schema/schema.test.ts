@@ -1,5 +1,5 @@
 import { getTableName, is } from 'drizzle-orm';
-import { SQLiteTable, getTableConfig } from 'drizzle-orm/sqlite-core';
+import { PgTable, getTableConfig } from 'drizzle-orm/pg-core';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { setClockForTests } from '../../time/clock';
 import { normalizeLogin } from '../../users/login';
@@ -9,7 +9,7 @@ import {
   ensureRole,
   insertUser,
   newUserValues,
-  sqliteCode,
+  postgresCode,
 } from '../__fixtures__/test-db';
 import type { AppDb } from '../connection';
 import { ConflictError, ReferenceError as DbReferenceError, mapDbError } from '../errors';
@@ -28,38 +28,51 @@ import * as drizzleSchema from '.';
 
 let db: AppDb;
 
-beforeEach(() => {
-  db = createMigratedDb();
+beforeEach(async () => {
+  db = await createMigratedDb();
 });
 
-afterEach(() => {
+afterEach(async () => {
   setClockForTests();
-  db.$client.close();
+  await db.$client.end();
 });
 
-const tableNames = () =>
-  db.$client
-    .prepare(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> '__drizzle_migrations' ORDER BY name",
+const tableNames = async () =>
+  (
+    await db.$client.query<{ name: string }>(`
+    SELECT table_name AS name FROM information_schema.tables
+    WHERE table_schema = 'public' AND table_name <> 'securedesk_migrations'
+    ORDER BY table_name
+  `)
+  ).rows.map(({ name }) => name);
+
+const tableColumns = async (table: string) =>
+  (
+    await db.$client.query<{ name: string; notnull: boolean; type: string }>(
+      `
+    SELECT column_name AS name, is_nullable = 'NO' AS notnull, data_type AS type
+    FROM information_schema.columns WHERE table_schema = 'public' AND table_name = $1
+    ORDER BY ordinal_position
+  `,
+      [table],
     )
-    .all()
-    .map((row) => (row as { name: string }).name);
+  ).rows;
 
-const columnsOf = (table: string) =>
-  (db.$client.pragma(`table_info(${table})`) as { name: string; notnull: number }[]).map(
-    (column) => column.name,
-  );
+const columnsOf = async (table: string) => (await tableColumns(table)).map(({ name }) => name);
 
-/** Column lists of every index on a table, with whether it is unique. */
-const indexesOf = (table: string) =>
-  (db.$client.pragma(`index_list(${table})`) as { name: string; unique: number }[]).map(
-    (index) => ({
-      unique: index.unique === 1,
-      columns: (db.$client.pragma(`index_info(${index.name})`) as { name: string }[]).map(
-        (column) => column.name,
-      ),
-    }),
-  );
+const indexesOf = async (table: string) =>
+  (
+    await db.$client.query<{ unique: boolean; columns: string[] }>(
+      `
+    SELECT i.indisunique AS "unique", array_agg(a.attname::text ORDER BY k.ordinal) AS columns
+    FROM pg_index i
+    CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(num, ordinal)
+    JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.num
+    WHERE i.indrelid = to_regclass($1) GROUP BY i.indexrelid, i.indisunique
+  `,
+      [table],
+    )
+  ).rows;
 
 function newSession(userId: string, overrides: Partial<typeof sessions.$inferInsert> = {}) {
   return {
@@ -72,8 +85,8 @@ function newSession(userId: string, overrides: Partial<typeof sessions.$inferIns
 }
 
 describe('migrated schema', () => {
-  it('contains the core, ticket, abuse-defence, audit and observability tables', () => {
-    expect(tableNames()).toEqual([
+  it('contains the core, ticket, abuse-defence, audit and observability tables', async () => {
+    expect(await tableNames()).toEqual([
       'audit_log',
       'canary_webhook_receipts',
       'captcha_challenges',
@@ -92,40 +105,52 @@ describe('migrated schema', () => {
     ]);
   });
 
-  it('has the indexes the specification requires', () => {
-    expect(indexesOf('users')).toContainEqual({ unique: true, columns: ['login_normalized'] });
-    expect(indexesOf('sessions')).toContainEqual({ unique: true, columns: ['token_hash'] });
-    expect(indexesOf('sessions')).toContainEqual({ unique: false, columns: ['user_id'] });
-    expect(indexesOf('sessions')).toContainEqual({ unique: false, columns: ['last_activity_at'] });
-    expect(indexesOf('password_history')).toContainEqual({ unique: false, columns: ['user_id'] });
-    expect(indexesOf('permissions')).toContainEqual({ unique: true, columns: ['code'] });
+  it('has the indexes the specification requires', async () => {
+    expect(await indexesOf('users')).toContainEqual({
+      unique: true,
+      columns: ['login_normalized'],
+    });
+    expect(await indexesOf('sessions')).toContainEqual({ unique: true, columns: ['token_hash'] });
+    expect(await indexesOf('sessions')).toContainEqual({ unique: false, columns: ['user_id'] });
+    expect(await indexesOf('sessions')).toContainEqual({
+      unique: false,
+      columns: ['last_activity_at'],
+    });
+    expect(await indexesOf('password_history')).toContainEqual({
+      unique: false,
+      columns: ['user_id'],
+    });
+    expect(await indexesOf('permissions')).toContainEqual({ unique: true, columns: ['code'] });
     // The ticket policy filters on creator and assignee, and lists are filtered by status.
-    expect(indexesOf('tickets')).toContainEqual({ unique: false, columns: ['created_by_user_id'] });
-    expect(indexesOf('tickets')).toContainEqual({
+    expect(await indexesOf('tickets')).toContainEqual({
+      unique: false,
+      columns: ['created_by_user_id'],
+    });
+    expect(await indexesOf('tickets')).toContainEqual({
       unique: false,
       columns: ['assigned_to_user_id'],
     });
-    expect(indexesOf('tickets')).toContainEqual({ unique: false, columns: ['status'] });
+    expect(await indexesOf('tickets')).toContainEqual({ unique: false, columns: ['status'] });
     // Module 2 (backlog section 4): attempt counters read by login and by IP, purges by time.
-    expect(indexesOf('login_attempts')).toEqual(
+    expect(await indexesOf('login_attempts')).toEqual(
       expect.arrayContaining([
         { unique: false, columns: ['login_normalized', 'occurred_at'] },
         { unique: false, columns: ['ip_key', 'occurred_at'] },
         { unique: false, columns: ['occurred_at'] },
       ]),
     );
-    expect(indexesOf('security_events')).toEqual(
+    expect(await indexesOf('security_events')).toEqual(
       expect.arrayContaining([
         { unique: false, columns: ['occurred_at'] },
         { unique: false, columns: ['severity', 'acknowledged_at'] },
         { unique: false, columns: ['type'] },
       ]),
     );
-    expect(indexesOf('honeytokens')).toContainEqual({
+    expect(await indexesOf('honeytokens')).toContainEqual({
       unique: true,
       columns: ['login_normalized'],
     });
-    expect(indexesOf('captcha_challenges')).toContainEqual({
+    expect(await indexesOf('captcha_challenges')).toContainEqual({
       unique: false,
       columns: ['expires_at'],
     });
@@ -137,44 +162,44 @@ describe('the Drizzle schema in code matches the migrations', () => {
   // db:generate`: the application would then query columns the migrated database lacks.
   const declaredTables = () =>
     (Object.values(drizzleSchema) as unknown[])
-      .filter((value): value is SQLiteTable => is(value, SQLiteTable))
+      .filter((value): value is PgTable => is(value, PgTable))
       .map((table) => getTableConfig(table));
 
-  it('declares exactly the migrated tables', () => {
+  it('declares exactly the migrated tables', async () => {
     expect(
       declaredTables()
         .map((table) => table.name)
         .sort(),
-    ).toEqual(tableNames());
+    ).toEqual(await tableNames());
   });
 
-  it('declares the same columns, with the same NOT NULL-ness, as the migrated tables', () => {
+  it('declares the same columns, with the same NOT NULL-ness, as the migrated tables', async () => {
     for (const table of declaredTables()) {
-      const migrated = (
-        db.$client.pragma(`table_info(${table.name})`) as { name: string; notnull: number }[]
-      ).map((column) => `${column.name}:${column.notnull === 1}`);
+      const migrated = (await tableColumns(table.name)).map(
+        (column) => `${column.name}:${column.notnull}`,
+      );
       const declared = table.columns.map((column) => `${column.name}:${column.notNull}`);
 
       expect(declared.sort(), `table ${table.name}`).toEqual(migrated.sort());
     }
   });
 
-  it('declares the same foreign keys as the migrated tables', () => {
+  it('declares the same foreign keys as the migrated tables', async () => {
     const declared = declaredTables().flatMap((table) =>
       table.foreignKeys.map((foreignKey) => {
         const { columns, foreignTable, foreignColumns } = foreignKey.reference();
         return `${table.name}.${columns.map((c) => c.name)} -> ${getTableName(foreignTable)}.${foreignColumns.map((c) => c.name)}`;
       }),
     );
-    const migrated = tableNames().flatMap((table) =>
-      (
-        db.$client.pragma(`foreign_key_list(${table})`) as {
-          from: string;
-          table: string;
-          to: string;
-        }[]
-      ).map((fk) => `${table}.${fk.from} -> ${fk.table}.${fk.to}`),
-    );
+    const { rows } = await db.$client.query<{ source: string; destination: string }>(`
+      SELECT kcu.table_name || '.' || kcu.column_name AS source,
+             ccu.table_name || '.' || ccu.column_name AS destination
+      FROM information_schema.table_constraints tc
+      JOIN information_schema.key_column_usage kcu USING (constraint_schema, constraint_name)
+      JOIN information_schema.constraint_column_usage ccu USING (constraint_schema, constraint_name)
+      WHERE tc.table_schema = 'public' AND tc.constraint_type = 'FOREIGN KEY'
+    `);
+    const migrated = rows.map(({ source, destination }) => `${source} -> ${destination}`);
 
     expect(declared.sort()).toEqual(migrated.sort());
     // role_permissions -> roles, role_permissions -> permissions, users -> roles,
@@ -224,12 +249,16 @@ describe('no plaintext credentials can be stored', () => {
     'audit_log.entry_hash',
   ];
 
-  it('limits credential-like columns to password_hash and token_hash plus non-secret metadata', () => {
-    const credentialLike = tableNames().flatMap((table) =>
-      columnsOf(table)
-        .filter((column) => CREDENTIAL_NAME.test(column))
-        .map((column) => `${table}.${column}`),
-    );
+  it('limits credential-like columns to password_hash and token_hash plus non-secret metadata', async () => {
+    const credentialLike = (
+      await Promise.all(
+        (await tableNames()).map(async (table) =>
+          (await columnsOf(table))
+            .filter((column) => CREDENTIAL_NAME.test(column))
+            .map((column) => `${table}.${column}`),
+        ),
+      )
+    ).flat();
 
     expect([...credentialLike].sort()).toEqual(
       [...CREDENTIAL_COLUMNS, ...NON_SECRET_METADATA].sort(),
@@ -238,9 +267,11 @@ describe('no plaintext credentials can be stored', () => {
 
   // `honeytokens` is a registry of traps: it holds the NAME of an environment variable, never a
   // Canarytokens URL or key.
-  it('has no table that looks like it keeps credentials, other than the password history', () => {
+  it('has no table that looks like it keeps credentials, other than the password history', async () => {
     expect(
-      tableNames().filter((table) => CREDENTIAL_NAME.test(table) && table !== 'honeytokens'),
+      (await tableNames()).filter(
+        (table) => CREDENTIAL_NAME.test(table) && table !== 'honeytokens',
+      ),
     ).toEqual(['password_history']);
   });
 
@@ -290,10 +321,10 @@ describe('no plaintext credentials can be stored', () => {
     expect(CREDENTIAL_NAME.test(name)).toBe(false);
   });
 
-  it('stores every credential as text in an explicitly hash-or-encrypted column', () => {
+  it('stores every credential as text in an explicitly hash-or-encrypted column', async () => {
     for (const qualified of CREDENTIAL_COLUMNS) {
       const [table, column] = qualified.split('.') as [string, string];
-      const info = db.$client.pragma(`table_info(${table})`) as { name: string; type: string }[];
+      const info = await tableColumns(table);
 
       expect(column).toMatch(/(?:_hash|_encrypted)$/);
       expect(info.find((candidate) => candidate.name === column)?.type.toLowerCase()).toBe('text');
@@ -302,86 +333,73 @@ describe('no plaintext credentials can be stored', () => {
 });
 
 describe('users', () => {
-  it('rejects a user without a role (role_id is NOT NULL)', () => {
+  it('rejects a user without a role (role_id is NOT NULL)', async () => {
     const withoutRole: Partial<typeof users.$inferInsert> = newUserValues();
     delete withoutRole.roleId;
 
-    const error = captureError(() =>
-      db
-        .insert(users)
-        .values(withoutRole as never)
-        .run(),
+    const error = await captureError(
+      async () => await db.insert(users).values(withoutRole as never),
     );
 
-    expect(sqliteCode(error)).toBe('SQLITE_CONSTRAINT_NOTNULL');
+    expect(postgresCode(error)).toBe('23502');
   });
 
-  it('rejects a user whose role does not exist (the foreign key is enforced)', () => {
-    const error = captureError(() =>
-      db
-        .insert(users)
-        .values(newUserValues({ roleId: 'no-such-role' }))
-        .run(),
+  it('rejects a user whose role does not exist (the foreign key is enforced)', async () => {
+    const error = await captureError(
+      async () => await db.insert(users).values(newUserValues({ roleId: 'no-such-role' })),
     );
 
     expect(mapDbError(error)).toBeInstanceOf(DbReferenceError);
   });
 
-  it('accepts a user with a valid role', () => {
-    const id = insertUser(db, { roleId: ensureRole(db, 'manager') });
+  it('accepts a user with a valid role', async () => {
+    const id = await insertUser(db, { roleId: await ensureRole(db, 'manager') });
 
-    expect(db.select().from(users).all()).toMatchObject([{ id, roleId: 'manager' }]);
+    expect(await db.select().from(users)).toMatchObject([{ id, roleId: 'manager' }]);
   });
 
   it.each([
     ['letter case', 'EMPLOYEE1'],
     ['Unicode compatibility form (full-width letters)', 'ＥＭＰＬＯＹＥＥ１'],
-  ])('rejects a second login that differs only by %s', (_label, variant) => {
-    insertUser(db, { login: 'employee1' });
+  ])('rejects a second login that differs only by %s', async (_label, variant) => {
+    await insertUser(db, { login: 'employee1' });
 
-    const error = captureError(() =>
-      db
-        .insert(users)
-        .values(newUserValues({ login: variant }))
-        .run(),
+    const error = await captureError(
+      async () => await db.insert(users).values(newUserValues({ login: variant })),
     );
 
     expect(mapDbError(error)).toBeInstanceOf(ConflictError);
   });
 
-  it('rejects an accent written decomposed when the composed form already exists', () => {
-    insertUser(db, { login: 'Zo\u00e9' });
+  it('rejects an accent written decomposed when the composed form already exists', async () => {
+    await insertUser(db, { login: 'Zo\u00e9' });
 
-    const error = captureError(() =>
-      db
-        .insert(users)
-        .values(newUserValues({ login: 'Zoe\u0301' }))
-        .run(),
+    const error = await captureError(
+      async () => await db.insert(users).values(newUserValues({ login: 'Zoe\u0301' })),
     );
 
     expect(mapDbError(error)).toBeInstanceOf(ConflictError);
   });
 
-  it('keeps the login spelling and allows genuinely different logins', () => {
-    insertUser(db, { login: 'Employee1' });
-    insertUser(db, { login: 'employee2' });
+  it('keeps the login spelling and allows genuinely different logins', async () => {
+    await insertUser(db, { login: 'Employee1' });
+    await insertUser(db, { login: 'employee2' });
 
     expect(
-      db
+      await db
         .select({ login: users.login, normalized: users.loginNormalized })
         .from(users)
-        .orderBy(users.login)
-        .all(),
+        .orderBy(users.login),
     ).toEqual([
       { login: 'Employee1', normalized: normalizeLogin('Employee1') },
       { login: 'employee2', normalized: 'employee2' },
     ]);
   });
 
-  it('applies the documented defaults: a UUID id, not blocked, not deleted', () => {
-    insertUser(db);
+  it('applies the documented defaults: a UUID id, not blocked, not deleted', async () => {
+    await insertUser(db);
 
-    const [row] = db.select().from(users).all();
+    const [row] = await db.select().from(users);
 
     expect(row?.id).toMatch(
       /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
@@ -394,31 +412,31 @@ describe('users', () => {
     });
   });
 
-  it('stores timestamps as UTC epoch milliseconds taken from the injectable clock', () => {
+  it('stores timestamps as timestamp with time zone taken from the injectable clock', async () => {
     setClockForTests({ now: () => new Date('2030-01-02T03:04:05.678Z') });
-    insertUser(db, { temporaryPasswordExpiresAt: new Date('2030-01-02T15:04:05.678Z') });
+    await insertUser(db, { temporaryPasswordExpiresAt: new Date('2030-01-02T15:04:05.678Z') });
 
-    const raw = db.$client
-      .prepare(
-        'SELECT created_at, typeof(created_at) AS created_type, temporary_password_expires_at AS expires FROM users',
+    const raw = (
+      await db.$client.query(
+        'SELECT created_at, pg_typeof(created_at)::text AS created_type, temporary_password_expires_at AS expires FROM users',
       )
-      .get();
+    ).rows[0];
 
     expect(raw).toEqual({
-      created_at: Date.parse('2030-01-02T03:04:05.678Z'),
-      created_type: 'integer',
-      expires: Date.parse('2030-01-02T15:04:05.678Z'),
+      created_at: new Date('2030-01-02T03:04:05.678Z'),
+      created_type: 'timestamp with time zone',
+      expires: new Date('2030-01-02T15:04:05.678Z'),
     });
   });
 
-  it('refreshes updated_at on update without touching created_at', () => {
+  it('refreshes updated_at on update without touching created_at', async () => {
     setClockForTests({ now: () => new Date('2030-01-01T00:00:00.000Z') });
-    const id = insertUser(db);
+    const id = await insertUser(db);
     setClockForTests({ now: () => new Date('2030-01-01T06:00:00.000Z') });
 
-    db.update(users).set({ firstName: 'Changed' }).run();
+    await db.update(users).set({ firstName: 'Changed' });
 
-    const [row] = db.select().from(users).all();
+    const [row] = await db.select().from(users);
     expect(row).toMatchObject({
       id,
       createdAt: new Date('2030-01-01T00:00:00.000Z'),
@@ -428,32 +446,34 @@ describe('users', () => {
 });
 
 describe('roles, permissions and role_permissions', () => {
-  it('rejects a duplicate permission code even under a different id', () => {
-    db.insert(permissions).values({ id: 'a', code: 'users:read', description: 'x' }).run();
+  it('rejects a duplicate permission code even under a different id', async () => {
+    await db.insert(permissions).values({ id: 'a', code: 'users:read', description: 'x' });
 
-    const error = captureError(() =>
-      db.insert(permissions).values({ id: 'b', code: 'users:read', description: 'y' }).run(),
+    const error = await captureError(
+      async () =>
+        await db.insert(permissions).values({ id: 'b', code: 'users:read', description: 'y' }),
     );
 
     expect(mapDbError(error)).toBeInstanceOf(ConflictError);
   });
 
-  it('rejects the same role/permission link twice (composite primary key)', () => {
-    const roleId = ensureRole(db, 'manager');
-    db.insert(permissions).values({ id: 'users:read', code: 'users:read', description: 'x' }).run();
+  it('rejects the same role/permission link twice (composite primary key)', async () => {
+    const roleId = await ensureRole(db, 'manager');
+    await db.insert(permissions).values({ id: 'users:read', code: 'users:read', description: 'x' });
     const link = { roleId, permissionId: 'users:read' };
-    db.insert(rolePermissions).values(link).run();
+    await db.insert(rolePermissions).values(link);
 
-    const error = captureError(() => db.insert(rolePermissions).values(link).run());
+    const error = await captureError(async () => await db.insert(rolePermissions).values(link));
 
     expect(mapDbError(error)).toBeInstanceOf(ConflictError);
   });
 
-  it('rejects a link to a role or permission that does not exist', () => {
-    db.insert(permissions).values({ id: 'users:read', code: 'users:read', description: 'x' }).run();
+  it('rejects a link to a role or permission that does not exist', async () => {
+    await db.insert(permissions).values({ id: 'users:read', code: 'users:read', description: 'x' });
 
-    const error = captureError(() =>
-      db.insert(rolePermissions).values({ roleId: 'ghost', permissionId: 'users:read' }).run(),
+    const error = await captureError(
+      async () =>
+        await db.insert(rolePermissions).values({ roleId: 'ghost', permissionId: 'users:read' }),
     );
 
     expect(mapDbError(error)).toBeInstanceOf(DbReferenceError);
@@ -461,62 +481,65 @@ describe('roles, permissions and role_permissions', () => {
 });
 
 describe('sessions', () => {
-  it.each(AUTH_STAGES)('accepts the auth stage %s', (authStage) => {
-    const userId = insertUser(db);
+  it.each(AUTH_STAGES)('accepts the auth stage %s', async (authStage) => {
+    const userId = await insertUser(db);
 
-    db.insert(sessions).values(newSession(userId, { authStage })).run();
+    await db.insert(sessions).values(newSession(userId, { authStage }));
 
-    expect(db.select({ stage: sessions.authStage }).from(sessions).all()).toEqual([
+    expect(await db.select({ stage: sessions.authStage }).from(sessions)).toEqual([
       { stage: authStage },
     ]);
   });
 
-  it('rejects any other auth stage at the database level', () => {
-    const userId = insertUser(db);
+  it('rejects any other auth stage at the database level', async () => {
+    const userId = await insertUser(db);
 
-    const error = captureError(() =>
-      db
-        .insert(sessions)
-        .values(newSession(userId, { authStage: 'ADMIN' as never }))
-        .run(),
+    const error = await captureError(
+      async () =>
+        await db.insert(sessions).values(newSession(userId, { authStage: 'ADMIN' as never })),
     );
 
-    expect(sqliteCode(error)).toBe('SQLITE_CONSTRAINT_CHECK');
+    expect(postgresCode(error)).toBe('23514');
   });
 
-  it('rejects a second session with the same token digest', () => {
-    const userId = insertUser(db);
-    db.insert(sessions).values(newSession(userId)).run();
+  it('rejects a second session with the same token digest', async () => {
+    const userId = await insertUser(db);
+    await db.insert(sessions).values(newSession(userId));
 
-    const error = captureError(() => db.insert(sessions).values(newSession(userId)).run());
+    const error = await captureError(
+      async () => await db.insert(sessions).values(newSession(userId)),
+    );
 
     expect(mapDbError(error)).toBeInstanceOf(ConflictError);
   });
 
-  it('rejects a session for a user that does not exist', () => {
-    const error = captureError(() => db.insert(sessions).values(newSession('ghost-user')).run());
+  it('rejects a session for a user that does not exist', async () => {
+    const error = await captureError(
+      async () =>
+        await db.insert(sessions).values(newSession('00000000-0000-4000-8000-000000000099')),
+    );
 
     expect(mapDbError(error)).toBeInstanceOf(DbReferenceError);
   });
 
-  it('can be revoked: revoked_at is empty until set, and the row is kept', () => {
-    const userId = insertUser(db);
-    db.insert(sessions).values(newSession(userId)).run();
-    expect(db.select().from(sessions).all()[0]?.revokedAt).toBeNull();
+  it('can be revoked: revoked_at is empty until set, and the row is kept', async () => {
+    const userId = await insertUser(db);
+    await db.insert(sessions).values(newSession(userId));
+    expect((await db.select().from(sessions))[0]?.revokedAt).toBeNull();
 
     const revokedAt = new Date('2030-01-01T01:00:00.000Z');
-    db.update(sessions).set({ revokedAt }).run();
+    await db.update(sessions).set({ revokedAt });
 
-    expect(db.select().from(sessions).all()[0]?.revokedAt).toEqual(revokedAt);
+    expect((await db.select().from(sessions))[0]?.revokedAt).toEqual(revokedAt);
   });
 
-  it('defaults created_at and last_activity_at from the clock', () => {
+  it('defaults created_at and last_activity_at from the clock', async () => {
     setClockForTests({ now: () => new Date('2030-03-03T03:03:03.000Z') });
-    const userId = insertUser(db);
+    const userId = await insertUser(db);
 
-    db.insert(sessions).values(newSession(userId)).run();
+    await db.insert(sessions).values(newSession(userId));
 
-    expect(db.select().from(sessions).all()[0]).toMatchObject({
+    expect((await db.select().from(sessions))[0]).toMatchObject({
       createdAt: new Date('2030-03-03T03:03:03.000Z'),
       lastActivityAt: new Date('2030-03-03T03:03:03.000Z'),
     });
@@ -524,26 +547,29 @@ describe('sessions', () => {
 });
 
 describe('password_history', () => {
-  it('belongs to an existing user and records a hash', () => {
-    const userId = insertUser(db);
-    db.insert(passwordHistory).values({ userId, passwordHash: 'old-hash' }).run();
+  it('belongs to an existing user and records a hash', async () => {
+    const userId = await insertUser(db);
+    await db.insert(passwordHistory).values({ userId, passwordHash: 'old-hash' });
 
-    expect(db.select().from(passwordHistory).all()).toMatchObject([
+    expect(await db.select().from(passwordHistory)).toMatchObject([
       { userId, passwordHash: 'old-hash' },
     ]);
 
-    const error = captureError(() =>
-      db.insert(passwordHistory).values({ userId: 'ghost', passwordHash: 'h' }).run(),
+    const error = await captureError(
+      async () =>
+        await db
+          .insert(passwordHistory)
+          .values({ userId: '00000000-0000-4000-8000-000000000099', passwordHash: 'h' }),
     );
     expect(mapDbError(error)).toBeInstanceOf(DbReferenceError);
   });
 });
 
 describe('security_settings', () => {
-  it('accepts the default row: length 12, personal-data rule off, expiry disabled, 15 minutes idle', () => {
-    db.insert(securitySettings).values({ id: 1 }).run();
+  it('accepts the default row: length 12, personal-data rule off, expiry disabled, 15 minutes idle', async () => {
+    await db.insert(securitySettings).values({ id: 1 });
 
-    expect(db.select().from(securitySettings).all()).toMatchObject([
+    expect(await db.select().from(securitySettings)).toMatchObject([
       {
         id: 1,
         minPasswordLength: 12,
@@ -555,45 +581,52 @@ describe('security_settings', () => {
     ]);
   });
 
-  it('rejects min_password_length = 11 (the variant-2 floor) on insert and on update', () => {
-    const onInsert = captureError(() =>
-      db.insert(securitySettings).values({ id: 1, minPasswordLength: 11 }).run(),
+  it('rejects min_password_length = 11 (the variant-2 floor) on insert and on update', async () => {
+    const onInsert = await captureError(
+      async () => await db.insert(securitySettings).values({ id: 1, minPasswordLength: 11 }),
     );
-    expect(sqliteCode(onInsert)).toBe('SQLITE_CONSTRAINT_CHECK');
+    expect(postgresCode(onInsert)).toBe('23514');
 
-    db.insert(securitySettings).values({ id: 1, minPasswordLength: 12 }).run();
-    const onUpdate = captureError(() =>
-      db.update(securitySettings).set({ minPasswordLength: 11 }).run(),
+    await db.insert(securitySettings).values({ id: 1, minPasswordLength: 12 });
+    const onUpdate = await captureError(
+      async () => await db.update(securitySettings).set({ minPasswordLength: 11 }),
     );
-    expect(sqliteCode(onUpdate)).toBe('SQLITE_CONSTRAINT_CHECK');
+    expect(postgresCode(onUpdate)).toBe('23514');
   });
 
-  it('allows raising the minimum above 12', () => {
-    db.insert(securitySettings).values({ id: 1 }).run();
+  it('allows raising the minimum above 12', async () => {
+    await db.insert(securitySettings).values({ id: 1 });
 
-    db.update(securitySettings).set({ minPasswordLength: 16 }).run();
+    await db.update(securitySettings).set({ minPasswordLength: 16 });
 
-    expect(db.select().from(securitySettings).all()[0]?.minPasswordLength).toBe(16);
+    expect((await db.select().from(securitySettings))[0]?.minPasswordLength).toBe(16);
   });
 
-  it('refuses a second row: a different id fails the singleton CHECK, the same id the primary key', () => {
-    db.insert(securitySettings).values({ id: 1 }).run();
+  it('refuses a second row: a different id fails the singleton CHECK, the same id the primary key', async () => {
+    await db.insert(securitySettings).values({ id: 1 });
 
-    const otherId = captureError(() => db.insert(securitySettings).values({ id: 2 }).run());
-    const sameId = captureError(() => db.insert(securitySettings).values({ id: 1 }).run());
+    const otherId = await captureError(
+      async () => await db.insert(securitySettings).values({ id: 2 }),
+    );
+    const sameId = await captureError(
+      async () => await db.insert(securitySettings).values({ id: 1 }),
+    );
 
-    expect(sqliteCode(otherId)).toBe('SQLITE_CONSTRAINT_CHECK');
+    expect(postgresCode(otherId)).toBe('23514');
     expect(mapDbError(sameId)).toBeInstanceOf(ConflictError);
-    expect(db.select().from(securitySettings).all()).toHaveLength(1);
+    expect(await db.select().from(securitySettings)).toHaveLength(1);
   });
 
-  it('records which user changed the settings, and only an existing one', () => {
-    const adminId = insertUser(db);
-    db.insert(securitySettings).values({ id: 1, updatedBy: adminId }).run();
-    expect(db.select().from(securitySettings).all()[0]?.updatedBy).toBe(adminId);
+  it('records which user changed the settings, and only an existing one', async () => {
+    const adminId = await insertUser(db);
+    await db.insert(securitySettings).values({ id: 1, updatedBy: adminId });
+    expect((await db.select().from(securitySettings))[0]?.updatedBy).toBe(adminId);
 
-    const error = captureError(() =>
-      db.update(securitySettings).set({ updatedBy: 'ghost-user' }).run(),
+    const error = await captureError(
+      async () =>
+        await db
+          .update(securitySettings)
+          .set({ updatedBy: '00000000-0000-4000-8000-000000000099' }),
     );
     expect(mapDbError(error)).toBeInstanceOf(DbReferenceError);
   });
@@ -610,33 +643,30 @@ describe('tickets', () => {
     ...overrides,
   });
 
-  it.each(TICKET_STATUSES)('accepts the status %s', (status) => {
-    const creator = insertUser(db);
+  it.each(TICKET_STATUSES)('accepts the status %s', async (status) => {
+    const creator = await insertUser(db);
 
-    db.insert(tickets).values(newTicket(creator, { status })).run();
+    await db.insert(tickets).values(newTicket(creator, { status }));
 
-    expect(db.select({ status: tickets.status }).from(tickets).all()).toEqual([{ status }]);
+    expect(await db.select({ status: tickets.status }).from(tickets)).toEqual([{ status }]);
   });
 
-  it.each(['CLOSED', 'open', ''])('rejects the status %j at the database level', (status) => {
-    const creator = insertUser(db);
+  it.each(['CLOSED', 'open', ''])('rejects the status %j at the database level', async (status) => {
+    const creator = await insertUser(db);
 
-    const error = captureError(() =>
-      db
-        .insert(tickets)
-        .values(newTicket(creator, { status: status as never }))
-        .run(),
+    const error = await captureError(
+      async () => await db.insert(tickets).values(newTicket(creator, { status: status as never })),
     );
 
-    expect(sqliteCode(error)).toBe('SQLITE_CONSTRAINT_CHECK');
+    expect(postgresCode(error)).toBe('23514');
   });
 
-  it('starts a ticket as OPEN and unassigned, with a UUID id and timestamps from the clock', () => {
+  it('starts a ticket as OPEN and unassigned, with a UUID id and timestamps from the clock', async () => {
     setClockForTests({ now: () => new Date('2030-03-03T03:03:03.000Z') });
-    const creator = insertUser(db);
+    const creator = await insertUser(db);
 
-    db.insert(tickets).values(newTicket(creator)).run();
-    const [row] = db.select().from(tickets).all();
+    await db.insert(tickets).values(newTicket(creator));
+    const [row] = await db.select().from(tickets);
 
     expect(row?.id).toMatch(
       /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
@@ -650,64 +680,58 @@ describe('tickets', () => {
     });
   });
 
-  it('refuses a ticket without a creator and one whose creator does not exist', () => {
-    const missing = captureError(() =>
-      db
-        .insert(tickets)
-        .values({ title: 't', description: 'd' } as never)
-        .run(),
+  it('refuses a ticket without a creator and one whose creator does not exist', async () => {
+    const missing = await captureError(
+      async () => await db.insert(tickets).values({ title: 't', description: 'd' } as never),
     );
-    const ghost = captureError(() => db.insert(tickets).values(newTicket('ghost-user')).run());
+    const ghost = await captureError(
+      async () =>
+        await db.insert(tickets).values(newTicket('00000000-0000-4000-8000-000000000099')),
+    );
 
-    expect(sqliteCode(missing)).toBe('SQLITE_CONSTRAINT_NOTNULL');
+    expect(postgresCode(missing)).toBe('23502');
     expect(mapDbError(ghost)).toBeInstanceOf(DbReferenceError);
   });
 
-  it('refuses an assignee that does not exist, but allows having none', () => {
-    const creator = insertUser(db);
-    db.insert(tickets)
-      .values(newTicket(creator, { assignedToUserId: null }))
-      .run();
+  it('refuses an assignee that does not exist, but allows having none', async () => {
+    const creator = await insertUser(db);
+    await db.insert(tickets).values(newTicket(creator, { assignedToUserId: null }));
 
-    const error = captureError(() =>
-      db
-        .insert(tickets)
-        .values(newTicket(creator, { assignedToUserId: 'ghost-user' }))
-        .run(),
+    const error = await captureError(
+      async () =>
+        await db
+          .insert(tickets)
+          .values(newTicket(creator, { assignedToUserId: '00000000-0000-4000-8000-000000000099' })),
     );
 
     expect(mapDbError(error)).toBeInstanceOf(DbReferenceError);
-    expect(db.select().from(tickets).all()).toHaveLength(1);
+    expect(await db.select().from(tickets)).toHaveLength(1);
   });
 
-  it('keeps creator and assignee apart: they may be different users, or the same one', () => {
-    const creator = insertUser(db, { login: 'guest1' });
-    const employee = insertUser(db, { login: 'employee1' });
+  it('keeps creator and assignee apart: they may be different users, or the same one', async () => {
+    const creator = await insertUser(db, { login: 'guest1' });
+    const employee = await insertUser(db, { login: 'employee1' });
 
-    db.insert(tickets)
-      .values(newTicket(creator, { assignedToUserId: employee }))
-      .run();
-    db.insert(tickets)
-      .values(newTicket(employee, { assignedToUserId: employee }))
-      .run();
+    await db.insert(tickets).values(newTicket(creator, { assignedToUserId: employee }));
+    await db.insert(tickets).values(newTicket(employee, { assignedToUserId: employee }));
 
     expect(
-      db.select({ by: tickets.createdByUserId, to: tickets.assignedToUserId }).from(tickets).all(),
+      await db.select({ by: tickets.createdByUserId, to: tickets.assignedToUserId }).from(tickets),
     ).toEqual([
       { by: creator, to: employee },
       { by: employee, to: employee },
     ]);
   });
 
-  it('refreshes updated_at when the status changes, without touching created_at', () => {
+  it('refreshes updated_at when the status changes, without touching created_at', async () => {
     setClockForTests({ now: () => new Date('2030-01-01T00:00:00.000Z') });
-    const creator = insertUser(db);
-    db.insert(tickets).values(newTicket(creator)).run();
+    const creator = await insertUser(db);
+    await db.insert(tickets).values(newTicket(creator));
     setClockForTests({ now: () => new Date('2030-01-01T06:00:00.000Z') });
 
-    db.update(tickets).set({ status: 'RESOLVED' }).run();
+    await db.update(tickets).set({ status: 'RESOLVED' });
 
-    expect(db.select().from(tickets).all()[0]).toMatchObject({
+    expect((await db.select().from(tickets))[0]).toMatchObject({
       status: 'RESOLVED',
       createdAt: new Date('2030-01-01T00:00:00.000Z'),
       updatedAt: new Date('2030-01-01T06:00:00.000Z'),

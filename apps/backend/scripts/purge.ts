@@ -1,21 +1,25 @@
-// CLI wrapper for `npm run maintenance:purge`. Modules are imported lazily so that a bad database
-// configuration is reported as a readable message instead of an import-time stack trace.
+import { DrizzleQueryError } from 'drizzle-orm';
+import { closeDatabase, db } from '../src/server/db/client';
+import { purgeExpired } from '../src/server/maintenance/purge';
+
 async function purgeMain(): Promise<void> {
   try {
-    const { db } = await import('../src/server/db/client');
-    const { purgeExpired } = await import('../src/server/maintenance/purge');
-    const file = db.$client.name;
-    const removed = purgeExpired(db);
-    db.$client.close();
+    const removed = await purgeExpired(db);
     console.log(
       `maintenance:purge OK - removed ${removed.loginAttempts} login attempts, ` +
-        `${removed.captchaChallenges} CAPTCHA challenges, ${removed.securityEvents} security events: ${file}`,
+        `${removed.captchaChallenges} CAPTCHA challenges, ${removed.securityEvents} security events`,
     );
   } catch (error) {
-    console.error(
-      `maintenance:purge failed: ${error instanceof Error ? error.message : String(error)}`,
-    );
+    const message =
+      error instanceof DrizzleQueryError
+        ? 'PostgreSQL rejected the purge operation.'
+        : error instanceof Error
+          ? error.message
+          : 'Unknown purge error.';
+    console.error(`maintenance:purge failed: ${message}`);
     process.exitCode = 1;
+  } finally {
+    await closeDatabase();
   }
 }
 

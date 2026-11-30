@@ -4,35 +4,33 @@ import { createMigratedDb, insertUser } from '../db/__fixtures__/test-db';
 import { auditLog, users } from '../db/schema';
 import { requestAudit } from './context';
 
-it('SEC-72 rolls back the state change and its audit entry together', () => {
-  const db = createMigratedDb();
+it('SEC-72 rolls back the state change and its audit entry together', async () => {
+  const db = await createMigratedDb();
   try {
-    const id = insertUser(db, { login: 'employee1', firstName: 'Before' });
+    const id = await insertUser(db, { login: 'employee1', firstName: 'Before' });
     const audit = requestAudit('request-72', '2001:db8::1', { id, login: 'employee1' });
     const abort = new Error('synthetic failure after recording');
 
-    expect(() =>
-      db.transaction(
-        (tx) => {
-          tx.update(users).set({ firstName: 'After' }).where(eq(users.id, id)).run();
-          audit.record(tx, {
+    await expect(
+      (async () =>
+        await db.transaction(async (tx) => {
+          await tx.update(users).set({ firstName: 'After' }).where(eq(users.id, id));
+          await audit.record(tx, {
             action: 'USER_UPDATED',
             outcome: 'SUCCESS',
             details: { changedFields: ['firstName'] },
             subject: { subjectLogin: 'employee1' },
           });
-          expect(tx.select().from(auditLog).all()).toMatchObject([
+          expect(await tx.select().from(auditLog)).toMatchObject([
             { action: 'USER_UPDATED', requestId: 'request-72' },
           ]);
           throw abort;
-        },
-        { behavior: 'immediate' },
-      ),
-    ).toThrow(abort);
+        }))(),
+    ).rejects.toThrow(abort);
 
-    expect(db.select().from(users).where(eq(users.id, id)).get()?.firstName).toBe('Before');
-    expect(db.select().from(auditLog).all()).toEqual([]);
+    expect((await db.select().from(users).where(eq(users.id, id)))[0]?.firstName).toBe('Before');
+    expect(await db.select().from(auditLog)).toEqual([]);
   } finally {
-    db.$client.close();
+    await db.$client.end();
   }
 });

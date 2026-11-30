@@ -42,7 +42,7 @@ describe('POST /api/captcha/challenge', () => {
     expect(svg).toContain('<path');
     expect(svg).not.toContain('<text');
     expect(JSON.stringify(body)).not.toMatch(/answer|secret|source/i);
-    expect(db.select().from(captchaChallenges).all()).toEqual([
+    expect(await db.select().from(captchaChallenges)).toEqual([
       expect.objectContaining({ answerMac: expect.stringMatching(/^[a-f0-9]{64}$/) }),
     ]);
     expect(response.headers.get('Cache-Control')).toBe('no-store');
@@ -63,19 +63,22 @@ describe('POST /api/captcha/challenge', () => {
   });
 
   it('purges expired rows while issuing a replacement', async () => {
-    db.insert(captchaChallenges)
-      .values({
-        id: 'expired-row',
-        purpose: 'login',
-        answerMac: 'a'.repeat(64),
-        expiresAt: new Date(Date.now() - 1),
-        ipKey: 'unknown',
-      })
-      .run();
+    await db.insert(captchaChallenges).values({
+      id: '00000000-0000-4000-8000-000000000001',
+      purpose: 'login',
+      answerMac: 'a'.repeat(64),
+      expiresAt: new Date(Date.now() - 1),
+      ipKey: 'unknown',
+    });
 
     expect((await post({ purpose: 'login' })).status).toBe(200);
     expect(
-      db.select().from(captchaChallenges).where(eq(captchaChallenges.id, 'expired-row')).get(),
+      (
+        await db
+          .select()
+          .from(captchaChallenges)
+          .where(eq(captchaChallenges.id, '00000000-0000-4000-8000-000000000001'))
+      )[0],
     ).toBeUndefined();
   });
 
@@ -93,17 +96,15 @@ describe('POST /api/captcha/challenge', () => {
 
   it('enforces the global cap on live unconsumed rows', async () => {
     const expiresAt = new Date(Date.now() + 120_000);
-    db.transaction((tx) => {
+    await db.transaction(async (tx) => {
       for (let index = 0; index < 1_000; index++) {
-        tx.insert(captchaChallenges)
-          .values({
-            id: `live-${index}`,
-            purpose: 'login',
-            answerMac: 'a'.repeat(64),
-            expiresAt,
-            ipKey: `address-${index}`,
-          })
-          .run();
+        await tx.insert(captchaChallenges).values({
+          id: `00000000-0000-4000-8000-${index.toString(16).padStart(12, '0')}`,
+          purpose: 'login',
+          answerMac: 'a'.repeat(64),
+          expiresAt,
+          ipKey: `address-${index}`,
+        });
       }
     });
 

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { sql } from 'drizzle-orm';
-import { check, index, integer, sqliteTable, text } from 'drizzle-orm/sqlite-core';
+import { bigint, check, index, pgTable, text, timestamp, uuid } from 'drizzle-orm/pg-core';
 import { clock } from '../../time/clock';
 
 export const LOGIN_ATTEMPT_KINDS = [
@@ -23,22 +23,23 @@ export type LoginAttemptOutcome = (typeof LOGIN_ATTEMPT_OUTCOMES)[number];
  * `login_normalized` is whatever login was submitted, whether or not such an account exists, so
  * a lock looks the same for real and invented logins; it is NULL for IP-level rows (honeypot,
  * CAPTCHA, markers). `ip_key` is the normalized client address from `security/client-ip.ts`.
- * Old rows are purged by `maintenance/purge.ts`. Timestamps are UTC epoch milliseconds.
+ * Old rows are purged by `maintenance/purge.ts`. Timestamps are timezone-aware.
  */
-export const loginAttempts = sqliteTable(
+export const loginAttempts = pgTable(
   'login_attempts',
   {
-    id: text('id')
+    id: uuid('id')
       .primaryKey()
       .$defaultFn(() => randomUUID()),
+    sequence: bigint('sequence', { mode: 'number' }).generatedAlwaysAsIdentity().unique(),
     loginNormalized: text('login_normalized'),
     ipKey: text('ip_key').notNull(),
     kind: text('kind', { enum: LOGIN_ATTEMPT_KINDS }).notNull(),
     outcome: text('outcome', { enum: LOGIN_ATTEMPT_OUTCOMES }).notNull(),
-    occurredAt: integer('occurred_at', { mode: 'timestamp_ms' })
+    occurredAt: timestamp('occurred_at', { withTimezone: true, mode: 'date' })
       .notNull()
       .$defaultFn(() => clock.now()),
-    resolvedAt: integer('resolved_at', { mode: 'timestamp_ms' }),
+    resolvedAt: timestamp('resolved_at', { withTimezone: true, mode: 'date' }),
   },
   (t) => [
     index('login_attempts_login_occurred_idx').on(t.loginNormalized, t.occurredAt),

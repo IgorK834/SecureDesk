@@ -1,9 +1,9 @@
-import { primaryKey, sqliteTable, text } from 'drizzle-orm/sqlite-core';
+import { pgTable, primaryKey, text } from 'drizzle-orm/pg-core';
 import { permissions } from './permissions';
 import { roles } from './roles';
 
 /** Which permissions a role grants. The composite key makes a duplicate link impossible. */
-export const rolePermissions = sqliteTable(
+export const rolePermissions = pgTable(
   'role_permissions',
   {
     roleId: text('role_id')

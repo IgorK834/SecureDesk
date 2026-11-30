@@ -5,7 +5,8 @@ metadata:
 data:
   APP_ORIGIN: {{ .Values.appOrigin | quote }}
   COOKIE_SECURE: {{ .Values.cookieSecure | toString | quote }}
-  DATABASE_PATH: /data/securedesk.sqlite
+  AUDIT_ANCHOR_PATH: /data/audit/head-anchor.json
+  ALERT_FILE_PATH: /data/alerts/security-alerts.jsonl
   TRUST_PROXY: 'true'
   TRUSTED_PROXY_HOPS: '1'
   CAPTCHA_LOGIN_PROVIDER: internal

@@ -146,7 +146,7 @@ describe('issueTemporaryCredential', () => {
       await vi.importActual<typeof import('./password-hasher')>('./password-hasher');
     vi.mocked(hashPassword).mockImplementationOnce(async (password) => {
       fakeClock.advance(5 * MINUTE_MS);
-      return realHash(password);
+      return await realHash(password);
     });
 
     const credential = await issueTemporaryCredential(fakeClock);
@@ -179,92 +179,90 @@ describe('applyTemporaryCredential', () => {
   let userId: string;
 
   beforeEach(async () => {
-    db = createMigratedDb();
-    userId = insertUser(db, {
+    db = await createMigratedDb();
+    userId = await insertUser(db, {
       passwordHash: await hashPassword('the user’s own chosen password'),
       mustChangePassword: false,
       temporaryPasswordExpiresAt: null,
     });
   });
-  afterEach(() => db.$client.close());
+  afterEach(async () => await db.$client.end());
 
-  const row = () => db.select().from(users).all()[0];
+  const row = async () => (await db.select().from(users))[0];
 
   it('makes the credential the password, forces a change at next login and sets the 12-hour expiry', async () => {
     fakeClock.advance(HOUR_MS);
     const credential = await issueTemporaryCredential(fakeClock);
 
-    db.transaction((tx) => applyTemporaryCredential(tx, userId, credential));
+    await db.transaction(async (tx) => await applyTemporaryCredential(tx, userId, credential));
 
-    expect(row()).toMatchObject({
+    expect(await row()).toMatchObject({
       passwordHash: credential.hash,
       mustChangePassword: true,
       temporaryPasswordExpiresAt: new Date(T0.getTime() + 13 * HOUR_MS),
       updatedAt: new Date(T0.getTime() + HOUR_MS),
     });
-    expect(await verifyPassword(row()?.passwordHash ?? '', credential.plaintext)).toBe(true);
+    expect(await verifyPassword((await row())?.passwordHash ?? '', credential.plaintext)).toBe(
+      true,
+    );
   });
 
   it('stores the Argon2id hash and no trace of the plaintext anywhere in the row', async () => {
     const credential = await issueTemporaryCredential(fakeClock);
 
-    db.transaction((tx) => applyTemporaryCredential(tx, userId, credential));
+    await db.transaction(async (tx) => await applyTemporaryCredential(tx, userId, credential));
 
-    expect(row()?.passwordHash).toMatch(/^\$argon2id\$/);
-    expect(JSON.stringify(db.select().from(users).all())).not.toContain(credential.plaintext);
+    expect((await row())?.passwordHash).toMatch(/^\$argon2id\$/);
+    expect(JSON.stringify(await db.select().from(users))).not.toContain(credential.plaintext);
   });
 
   it('replaces the previous password, which stops working', async () => {
     const credential = await issueTemporaryCredential(fakeClock);
 
-    db.transaction((tx) => applyTemporaryCredential(tx, userId, credential));
-
-    expect(await verifyPassword(row()?.passwordHash ?? '', 'the user’s own chosen password')).toBe(
-      false,
-    );
-  });
-
-  it('changes only the target user', () => {
-    const otherId = insertUser(db, { login: 'employee2', passwordHash: 'other-hash' });
-    const before = db
-      .select()
-      .from(users)
-      .all()
-      .find((u) => u.id === otherId);
-
-    db.transaction((tx) =>
-      applyTemporaryCredential(tx, userId, { hash: 'new-hash', expiresAt: new Date(T0) }),
-    );
+    await db.transaction(async (tx) => await applyTemporaryCredential(tx, userId, credential));
 
     expect(
-      db
-        .select()
-        .from(users)
-        .all()
-        .find((u) => u.id === otherId),
-    ).toStrictEqual(before);
+      await verifyPassword((await row())?.passwordHash ?? '', 'the user’s own chosen password'),
+    ).toBe(false);
   });
 
-  it('throws for a user that does not exist, rather than handing out a password that works for nobody', () => {
-    expect(() =>
-      db.transaction((tx) =>
-        applyTemporaryCredential(tx, 'no-such-user', { hash: 'h', expiresAt: new Date(T0) }),
-      ),
-    ).toThrow('user not found');
+  it('changes only the target user', async () => {
+    const otherId = await insertUser(db, { login: 'employee2', passwordHash: 'other-hash' });
+    const before = (await db.select().from(users)).find((u) => u.id === otherId);
+
+    await db.transaction(
+      async (tx) =>
+        await applyTemporaryCredential(tx, userId, { hash: 'new-hash', expiresAt: new Date(T0) }),
+    );
+
+    expect((await db.select().from(users)).find((u) => u.id === otherId)).toStrictEqual(before);
+  });
+
+  it('throws for a user that does not exist, rather than handing out a password that works for nobody', async () => {
+    await expect(
+      (async () =>
+        await db.transaction(
+          async (tx) =>
+            await applyTemporaryCredential(tx, '00000000-0000-4000-8000-000000000099', {
+              hash: 'h',
+              expiresAt: new Date(T0),
+            }),
+        ))(),
+    ).rejects.toThrow('user not found');
   });
 });
 
 describe('the plaintext never reaches any log (log-capture test)', () => {
   it('writes nothing to console or stdout/stderr while issuing and applying a credential', async () => {
-    const db = createMigratedDb();
-    const userId = insertUser(db);
+    const db = await createMigratedDb();
+    const userId = await insertUser(db);
     const output = captureOutput();
 
     const credential = await issueTemporaryCredential(fakeClock);
-    db.transaction((tx) => applyTemporaryCredential(tx, userId, credential));
+    await db.transaction(async (tx) => await applyTemporaryCredential(tx, userId, credential));
     const written = output.lines().join('\n');
     output.restore();
-    db.$client.close();
+    await db.$client.end();
 
     expect(written).not.toContain(credential.plaintext);
     expect(written).toBe('');

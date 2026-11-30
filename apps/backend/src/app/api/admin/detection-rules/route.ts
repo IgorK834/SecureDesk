@@ -10,5 +10,5 @@ export const dynamic = 'force-dynamic';
 export const GET = defineRoute({
   name: 'admin.detection_rules.list',
   auth: { stages: ['FULLY_AUTHENTICATED'], permission: PERMISSIONS.AUDIT_LOG_READ },
-  handler: () => noStoreJson({ items: listDetectionRules(db) }),
+  handler: async () => noStoreJson({ items: await listDetectionRules(db) }),
 });

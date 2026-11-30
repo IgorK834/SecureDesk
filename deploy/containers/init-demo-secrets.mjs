@@ -1,10 +1,33 @@
 import { randomBytes } from 'node:crypto';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 
-const keys = ['CSRF_SECRET', 'TOTP_ENCRYPTION_KEY', 'CAPTCHA_HMAC_SECRET', 'AUDIT_SUBJECT_PEPPER'];
-const contents = keys.map((key) => `${key}=${randomBytes(32).toString('base64')}\n`).join('');
-try {
-  writeFileSync('/data/demo-secrets.env', contents, { mode: 0o600, flag: 'wx' });
-} catch (error) {
-  if (error.code !== 'EEXIST') throw error;
+function ensureFile(filename, contents) {
+  try {
+    writeFileSync(filename, contents, { mode: 0o600, flag: 'wx' });
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+  }
 }
+
+const random = () => randomBytes(32).toString('hex');
+const roles = ['POSTGRES_PASSWORD', 'SECUREDESK_MIGRATOR_PASSWORD', 'SECUREDESK_APP_PASSWORD'];
+const bootstrap = '/postgres-secrets/roles.env';
+ensureFile(bootstrap, roles.map((key) => `${key}=${random()}\n`).join(''));
+const [postgres, migrator, app] = readFileSync(bootstrap, 'utf8')
+  .trim()
+  .split('\n')
+  .map((line) => line.split('=')[1]);
+if (![postgres, migrator, app].every((value) => /^[a-f0-9]{64}$/.test(value ?? ''))) {
+  throw new Error('Invalid Compose PostgreSQL role configuration.');
+}
+
+ensureFile(
+  '/migrator-secrets/database.env',
+  `DATABASE_MIGRATOR_URL=postgresql://securedesk_migrator:${migrator}@postgres:5432/securedesk\n`,
+);
+const keys = ['CSRF_SECRET', 'TOTP_ENCRYPTION_KEY', 'CAPTCHA_HMAC_SECRET', 'AUDIT_SUBJECT_PEPPER'];
+ensureFile(
+  '/app-secrets/application.env',
+  `DATABASE_URL=postgresql://securedesk_app:${app}@postgres:5432/securedesk\n` +
+    keys.map((key) => `${key}=${randomBytes(32).toString('base64')}\n`).join(''),
+);

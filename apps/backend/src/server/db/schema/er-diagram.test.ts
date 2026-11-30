@@ -1,8 +1,8 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createMigratedDb } from '../__fixtures__/test-db';
-import type { AppDb } from '../connection';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
+import { openLegacySqliteConnection, runMigrations } from '../migrate';
 
 // The ER diagram in docs/database-schema.md is part of the report. This test makes it
 // executable: it fails when the diagram and the migrated database disagree.
@@ -112,7 +112,7 @@ const normalizeDefault = (raw: string) => {
 };
 
 /** Every place where the diagram's notes and the migrated database disagree; empty when none. */
-function claimProblems(documented: Diagram, database: AppDb): string[] {
+function claimProblems(documented: Diagram, database: ReturnType<typeof drizzle>): string[] {
   const problems: string[] = [];
   const definitions = database.$client
     .prepare(
@@ -166,11 +166,12 @@ function claimProblems(documented: Diagram, database: AppDb): string[] {
   return problems;
 }
 
-let db: AppDb;
+let db: ReturnType<typeof drizzle>;
 let diagram: Diagram;
 
 beforeAll(() => {
-  db = createMigratedDb();
+  db = drizzle(openLegacySqliteConnection(':memory:'));
+  runMigrations(db);
   diagram = parseDiagram(readFileSync(DOC, 'utf8'));
 });
 afterAll(() => db.$client.close());

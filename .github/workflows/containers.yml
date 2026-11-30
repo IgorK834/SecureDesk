@@ -39,7 +39,7 @@ jobs:
         run: |
           export SECUREDESK_MIGRATOR_PASSWORD=$(openssl rand -hex 32)
           export SECUREDESK_APP_PASSWORD=$(openssl rand -hex 32)
-          sh deploy/postgres/init.sh
+          sh deploy/helm/securedesk/charts/postgresql/files/init.sh
           export PG_IMPORT_TEST_DATABASE_URL="postgresql://securedesk_migrator:$SECUREDESK_MIGRATOR_PASSWORD@$PGHOST:$PGPORT/$POSTGRES_DB"
           export PG_IMPORT_TEST_APP_URL="postgresql://securedesk_app:$SECUREDESK_APP_PASSWORD@$PGHOST:$PGPORT/$POSTGRES_DB"
           npx vitest run tests/integration/postgres-import.test.ts

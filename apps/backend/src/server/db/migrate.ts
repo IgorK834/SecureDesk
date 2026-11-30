@@ -1,7 +1,20 @@
 import path from 'node:path';
-import type Database from 'better-sqlite3';
+import { mkdirSync } from 'node:fs';
+import Database from 'better-sqlite3';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
+
+export function openLegacySqliteConnection(dbPath: string): Database.Database {
+  if (dbPath !== ':memory:') {
+    // eslint-disable-next-line security/detect-non-literal-fs-filename -- Legacy fixture path.
+    mkdirSync(path.dirname(dbPath), { recursive: true });
+  }
+  const sqlite = new Database(dbPath);
+  sqlite.pragma('journal_mode = WAL');
+  sqlite.pragma('foreign_keys = ON');
+  sqlite.pragma('busy_timeout = 5000');
+  return sqlite;
+}
 
 export const MIGRATIONS_FOLDER = path.join(__dirname, 'migrations');
 

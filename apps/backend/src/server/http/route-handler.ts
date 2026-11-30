@@ -188,7 +188,7 @@ export function defineRoute<
       const resolved =
         auth === 'public'
           ? null
-          : resolveSession(db, readSessionToken(request), {
+          : await resolveSession(db, readSessionToken(request), {
               ip: clientIp.raw,
               requestId,
             });
@@ -201,7 +201,7 @@ export function defineRoute<
       // A forged request must be refused before it can count as session activity.
       if (csrf !== 'webhook') assertCsrfProtection(request, session?.session);
 
-      if (session) touchSession(db, session.session.id);
+      if (session) await touchSession(db, session.session.id);
 
       const context = {
         request,
@@ -219,7 +219,7 @@ export function defineRoute<
       const reason = accessDenialReason(error);
       if (audit?.actorType === 'USER') {
         if (error instanceof ObjectAccessDeniedError) {
-          audit.record(
+          await audit.record(
             db,
             {
               action: 'OBJECT_ACCESS_DENIED',
@@ -229,7 +229,7 @@ export function defineRoute<
             'refusal',
           );
         } else if (reason) {
-          audit.record(
+          await audit.record(
             db,
             {
               action: 'ACCESS_DENIED',

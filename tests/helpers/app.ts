@@ -1,42 +1,29 @@
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { db } from '../../apps/backend/src/server/db/client';
-import { runMigrations } from '../../apps/backend/src/server/db/migrate';
+import { db, closeDatabase } from '../../apps/backend/src/server/db/client';
+import type { AppDb } from '../../apps/backend/src/server/db/connection';
 import { createApiClient } from './api-client';
+import { createTestDb } from './postgres';
 
-const globalForDb = globalThis as typeof globalThis & { __securedeskDb?: unknown };
+const globalForDb = globalThis as typeof globalThis & { __securedeskDb?: AppDb };
 
-/** A migrated, file-backed test application that never opens the development database. */
-export function createTestApp() {
+/** Each test application uses its own migrated PostgreSQL database. */
+export async function createTestApp() {
   const directory = mkdtempSync(join(tmpdir(), 'securedesk-integration-'));
-  const databasePath = join(directory, 'test.sqlite');
-  const previousPath = process.env.TEST_DATABASE_PATH;
-  process.env.TEST_DATABASE_PATH = databasePath;
-  delete globalForDb.__securedeskDb;
-  runMigrations(db);
-
-  const closeConnection = () => {
-    if (!globalForDb.__securedeskDb) return;
-    db.$client.close();
-    delete globalForDb.__securedeskDb;
-  };
+  const fixture = join(directory, 'database');
+  globalForDb.__securedeskDb = await createTestDb(fixture);
 
   return {
     client: createApiClient(),
-    databasePath,
     db,
-    restart() {
-      closeConnection();
-      // The lazy proxy opens the same persistent file on its next database operation.
-      void db.$client;
+    async restart() {
+      await closeDatabase();
+      globalForDb.__securedeskDb = await createTestDb(fixture);
     },
-    cleanup() {
-      closeConnection();
-      if (previousPath === undefined) delete process.env.TEST_DATABASE_PATH;
-      else process.env.TEST_DATABASE_PATH = previousPath;
+    async cleanup() {
+      await closeDatabase();
       rmSync(directory, { recursive: true, force: true });
     },
-    exists: () => existsSync(databasePath),
   };
 }

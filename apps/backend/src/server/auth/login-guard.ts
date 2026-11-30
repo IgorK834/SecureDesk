@@ -67,8 +67,8 @@ export const LOGIN_GUARD_STAGES: readonly LoginGuardStage[] = [
     run: async (context, { db }) => {
       if (!context.website) return continueLogin();
       await verifyPassword(await getDummyHash(), context.password);
-      recordIpFailure(db, { ipKey: context.ip, kind: 'HONEYPOT', now: context.now });
-      recordAggregated(db, {
+      await recordIpFailure(db, { ipKey: context.ip, kind: 'HONEYPOT', now: context.now });
+      await recordAggregated(db, {
         type: 'HONEYPOT_TRIGGERED',
         requestId: context.requestId,
         ipKey: context.ip,
@@ -84,8 +84,8 @@ export const LOGIN_GUARD_STAGES: readonly LoginGuardStage[] = [
   },
   {
     name: 'ipBlock',
-    run: (context, { db, ipFailedAttemptLimit }) => {
-      const blocked = checkIpBlock(db, {
+    run: async (context, { db, ipFailedAttemptLimit }) => {
+      const blocked = await checkIpBlock(db, {
         ipKey: context.ip,
         now: context.now,
         limit: ipFailedAttemptLimit,
@@ -125,14 +125,15 @@ export const LOGIN_GUARD_STAGES: readonly LoginGuardStage[] = [
   },
   {
     name: 'honeytoken',
-    run: (context, { db, audit }) => {
-      const token = db
-        .select()
-        .from(honeytokens)
-        .where(eq(honeytokens.loginNormalized, context.normalizedLogin))
-        .get();
+    run: async (context, { db, audit }) => {
+      const token = (
+        await db
+          .select()
+          .from(honeytokens)
+          .where(eq(honeytokens.loginNormalized, context.normalizedLogin))
+      )[0];
       if (token?.enabled) {
-        triggerHoneytoken({
+        await triggerHoneytoken({
           tokenId: token.id,
           source: token.kind,
           ctx: {
@@ -143,7 +144,7 @@ export const LOGIN_GUARD_STAGES: readonly LoginGuardStage[] = [
             now: context.now,
           },
         });
-        audit.record(
+        await audit.record(
           db,
           {
             action: 'AUTH_TRAP_ACCOUNT_USED',
@@ -159,8 +160,8 @@ export const LOGIN_GUARD_STAGES: readonly LoginGuardStage[] = [
   },
   {
     name: 'accountLock',
-    run: (context, { db, maxAttempts }) => {
-      const reservation = reserveCredentialAttempt(db, {
+    run: async (context, { db, maxAttempts }) => {
+      const reservation = await reserveCredentialAttempt(db, {
         loginNormalized: context.normalizedLogin,
         ipKey: context.ip,
         now: context.now,

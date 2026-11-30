@@ -1,4 +1,4 @@
-import { and, eq, gt, isNotNull, isNull, sql } from 'drizzle-orm';
+import { and, eq, gt, isNotNull, isNull } from 'drizzle-orm';
 import { systemAudit } from '../audit/context';
 import { subjectFor, type AuditSubject } from '../audit/subject';
 import { revokeAllForUser } from '../auth/session-service';
@@ -21,12 +21,12 @@ interface ActiveAttempt {
 
 type AttemptReader = Pick<AppDb, 'select'> | AppTransaction;
 
-function selectedAttempts(db: AttemptReader, condition: ReturnType<typeof eq>, now: Date) {
+async function selectedAttempts(db: AttemptReader, condition: ReturnType<typeof eq>, now: Date) {
   const cutoff = new Date(now.getTime() - ATTEMPT_WINDOW_MS);
-  return db
+  return await db
     .select({
       id: loginAttempts.id,
-      sequence: sql<number>`rowid`,
+      sequence: loginAttempts.sequence,
       loginNormalized: loginAttempts.loginNormalized,
       kind: loginAttempts.kind,
       outcome: loginAttempts.outcome,
@@ -35,15 +35,14 @@ function selectedAttempts(db: AttemptReader, condition: ReturnType<typeof eq>, n
     })
     .from(loginAttempts)
     .where(and(condition, gt(loginAttempts.occurredAt, cutoff)))
-    .orderBy(sql`rowid`)
-    .all();
+    .orderBy(loginAttempts.sequence);
 }
 
-const rowsForLogin = (db: AttemptReader, loginNormalized: string, now: Date) =>
-  selectedAttempts(db, eq(loginAttempts.loginNormalized, loginNormalized), now);
+const rowsForLogin = async (db: AttemptReader, loginNormalized: string, now: Date) =>
+  await selectedAttempts(db, eq(loginAttempts.loginNormalized, loginNormalized), now);
 
-const rowsForIp = (db: AttemptReader, ipKey: string, now: Date) =>
-  selectedAttempts(db, eq(loginAttempts.ipKey, ipKey), now);
+const rowsForIp = async (db: AttemptReader, ipKey: string, now: Date) =>
+  await selectedAttempts(db, eq(loginAttempts.ipKey, ipKey), now);
 
 function afterLastKindReset(rows: ActiveAttempt[], kind: 'CREDENTIAL' | 'PASSWORD_CHANGE') {
   let resetSequence = 0;
@@ -95,54 +94,50 @@ export interface ResolveAttemptContext {
 }
 
 /** Current account lock, including pending reservations that already exhaust the budget. */
-export function accountLockedUntil(
+export async function accountLockedUntil(
   db: AttemptReader,
   loginNormalized: string,
   now: Date,
   maxAttempts: number,
-): Date | undefined {
+): Promise<Date | undefined> {
   return lockedUntil(
-    active(afterLastKindReset(rowsForLogin(db, loginNormalized, now), 'CREDENTIAL')),
+    active(afterLastKindReset(await rowsForLogin(db, loginNormalized, now), 'CREDENTIAL')),
     maxAttempts,
   );
 }
 
 /** Atomically reserves one login credential verification. */
-export function reserveCredentialAttempt(
+export async function reserveCredentialAttempt(
   db: AppDb,
   input: CredentialAttemptInput,
-): CredentialAttemptReservation {
-  return db.transaction(
-    (tx) => {
-      const until = accountLockedUntil(tx, input.loginNormalized, input.now, input.maxAttempts);
-      if (until) return { status: 'locked' as const, lockedUntil: until };
+): Promise<CredentialAttemptReservation> {
+  return await db.transaction(async (tx) => {
+    const until = await accountLockedUntil(tx, input.loginNormalized, input.now, input.maxAttempts);
+    if (until) return { status: 'locked' as const, lockedUntil: until };
 
-      const [attempt] = tx
-        .insert(loginAttempts)
-        .values({
-          loginNormalized: input.loginNormalized,
-          ipKey: input.ipKey,
-          kind: 'CREDENTIAL',
-          outcome: 'PENDING',
-          occurredAt: input.now,
-        })
-        .returning({ id: loginAttempts.id })
-        .all();
-      if (!attempt) throw new Error('credential-attempt reservation was not inserted');
-      return { status: 'reserved' as const, attemptId: attempt.id };
-    },
-    { behavior: 'immediate' },
-  );
+    const [attempt] = await tx
+      .insert(loginAttempts)
+      .values({
+        loginNormalized: input.loginNormalized,
+        ipKey: input.ipKey,
+        kind: 'CREDENTIAL',
+        outcome: 'PENDING',
+        occurredAt: input.now,
+      })
+      .returning({ id: loginAttempts.id });
+    if (!attempt) throw new Error('credential-attempt reservation was not inserted');
+    return { status: 'reserved' as const, attemptId: attempt.id };
+  });
 }
 
 /** Resolves a reservation inside the caller's write transaction. */
-export function markCredentialAttempt(
+export async function markCredentialAttempt(
   tx: AppTransaction,
   attemptId: string,
   outcome: 'FAILED' | 'SUCCESS',
   now: Date,
-): void {
-  const { changes } = tx
+): Promise<void> {
+  const { rowCount: changes } = await tx
     .update(loginAttempts)
     .set({ outcome, resolvedAt: now })
     .where(
@@ -152,92 +147,91 @@ export function markCredentialAttempt(
         eq(loginAttempts.outcome, 'PENDING'),
         isNotNull(loginAttempts.loginNormalized),
       ),
-    )
-    .run();
+    );
   if (changes !== 1)
     throw new Error('credential-attempt reservation is missing or already resolved');
 }
 
 /** Resolves one login reservation and emits account-lock and spraying transitions. */
-export function resolveAttempt(
+export async function resolveAttempt(
   db: AppDb,
   attemptId: string,
   outcome: 'FAILED' | 'SUCCESS',
   ctx: ResolveAttemptContext,
-): { lockedUntil?: Date } {
-  const result = db.transaction<{
+): Promise<{ lockedUntil?: Date }> {
+  const result = await db.transaction<{
     lockedUntil?: Date;
     accountTransitioned?: boolean;
     distinctLogins?: number;
     loginNormalized?: string;
     ipKey?: string;
-  }>(
-    (tx) => {
-      const attempt = tx.select().from(loginAttempts).where(eq(loginAttempts.id, attemptId)).get();
-      if (
-        !attempt ||
-        attempt.loginNormalized === null ||
-        attempt.kind !== 'CREDENTIAL' ||
-        attempt.outcome !== 'PENDING'
-      ) {
-        throw new Error('credential-attempt reservation is missing or already resolved');
-      }
+  }>(async (tx) => {
+    const attempt = (
+      await tx.select().from(loginAttempts).where(eq(loginAttempts.id, attemptId))
+    )[0];
+    if (
+      !attempt ||
+      attempt.loginNormalized === null ||
+      attempt.kind !== 'CREDENTIAL' ||
+      attempt.outcome !== 'PENDING'
+    ) {
+      throw new Error('credential-attempt reservation is missing or already resolved');
+    }
 
-      markCredentialAttempt(tx, attemptId, outcome, ctx.now);
-      if (outcome === 'SUCCESS') return {};
+    await markCredentialAttempt(tx, attemptId, outcome, ctx.now);
+    if (outcome === 'SUCCESS') return {};
 
-      const failures = afterLastKindReset(
-        rowsForLogin(tx, attempt.loginNormalized, ctx.now),
-        'CREDENTIAL',
-      ).filter((row) => row.outcome === 'FAILED');
-      const until = lockedUntil(failures, ctx.maxAttempts);
-      const accountTransitioned = failures.length === ctx.maxAttempts;
-      if (until && accountTransitioned) {
-        const login = attempt.loginNormalized;
-        const subject =
-          ctx.audit?.subject ??
-          subjectFor(
-            login,
-            Boolean(
-              tx
+    const failures = afterLastKindReset(
+      await rowsForLogin(tx, attempt.loginNormalized, ctx.now),
+      'CREDENTIAL',
+    ).filter((row) => row.outcome === 'FAILED');
+    const until = lockedUntil(failures, ctx.maxAttempts);
+    const accountTransitioned = failures.length === ctx.maxAttempts;
+    if (until && accountTransitioned) {
+      const login = attempt.loginNormalized;
+      const subject =
+        ctx.audit?.subject ??
+        subjectFor(
+          login,
+          Boolean(
+            (
+              await tx
                 .select({ id: users.id })
                 .from(users)
                 .where(and(eq(users.loginNormalized, login), isNull(users.deletedAt)))
-                .get(),
-            ),
-          );
-        systemAudit(ctx.requestId, ctx.audit?.ip).record(
-          tx,
-          {
-            action: 'AUTH_ACCOUNT_LOCKED',
-            outcome: 'SUCCESS',
-            subject,
-            details: { attempts: ctx.maxAttempts, lockedUntil: until.toISOString() },
-          },
-          'refusal',
+            )[0],
+          ),
         );
-      }
-
-      const ipFailures = afterLastIpClear(rowsForIp(tx, attempt.ipKey, ctx.now)).filter(
-        (row) => row.kind === 'CREDENTIAL' && row.outcome === 'FAILED',
+      await systemAudit(ctx.requestId, ctx.audit?.ip).record(
+        tx,
+        {
+          action: 'AUTH_ACCOUNT_LOCKED',
+          outcome: 'SUCCESS',
+          subject,
+          details: { attempts: ctx.maxAttempts, lockedUntil: until.toISOString() },
+        },
+        'refusal',
       );
-      const distinctLogins = new Set(
-        ipFailures.flatMap((row) => (row.loginNormalized === null ? [] : [row.loginNormalized])),
-      ).size;
+    }
 
-      return {
-        ...(until && { lockedUntil: until }),
-        accountTransitioned,
-        distinctLogins,
-        loginNormalized: attempt.loginNormalized,
-        ipKey: attempt.ipKey,
-      };
-    },
-    { behavior: 'immediate' },
-  );
+    const ipFailures = afterLastIpClear(await rowsForIp(tx, attempt.ipKey, ctx.now)).filter(
+      (row) => row.kind === 'CREDENTIAL' && row.outcome === 'FAILED',
+    );
+    const distinctLogins = new Set(
+      ipFailures.flatMap((row) => (row.loginNormalized === null ? [] : [row.loginNormalized])),
+    ).size;
+
+    return {
+      ...(until && { lockedUntil: until }),
+      accountTransitioned,
+      distinctLogins,
+      loginNormalized: attempt.loginNormalized,
+      ipKey: attempt.ipKey,
+    };
+  });
 
   if (result.lockedUntil && result.accountTransitioned) {
-    recordSecurityEvent(db, {
+    await recordSecurityEvent(db, {
       type: 'ACCOUNT_LOCKED',
       requestId: ctx.requestId,
       ipKey: result.ipKey,
@@ -249,7 +243,7 @@ export function resolveAttempt(
 
   const sprayingThreshold = ctx.sprayingDistinctLoginThreshold;
   if (sprayingThreshold !== undefined && (result.distinctLogins ?? 0) >= sprayingThreshold) {
-    recordSecurityEventOncePerBucket(db, {
+    await recordSecurityEventOncePerBucket(db, {
       type: 'PASSWORD_SPRAYING_SUSPECTED',
       requestId: ctx.requestId,
       ipKey: result.ipKey,
@@ -282,10 +276,17 @@ function ipBlockFromRows(ipKey: string, rows: ActiveAttempt[], limit: number): I
 }
 
 /** Refuses an address after `limit` prior failed or pending attempts of any kind. */
-export function checkIpBlock(db: AppDb, input: IpBlockCheckInput): IpBlock | undefined {
-  const blocked = ipBlockFromRows(input.ipKey, rowsForIp(db, input.ipKey, input.now), input.limit);
+export async function checkIpBlock(
+  db: AppDb,
+  input: IpBlockCheckInput,
+): Promise<IpBlock | undefined> {
+  const blocked = ipBlockFromRows(
+    input.ipKey,
+    await rowsForIp(db, input.ipKey, input.now),
+    input.limit,
+  );
   if (blocked) {
-    recordAggregated(db, {
+    await recordAggregated(db, {
       type: 'LOGIN_IP_BLOCKED',
       requestId: input.requestId,
       ipKey: input.ipKey,
@@ -297,65 +298,74 @@ export function checkIpBlock(db: AppDb, input: IpBlockCheckInput): IpBlock | und
 }
 
 /** Lists every address whose current persistent window has exhausted the configured limit. */
-export function listIpBlocks(db: AttemptReader, now: Date, limit: number): IpBlock[] {
+export async function listIpBlocks(
+  db: AttemptReader,
+  now: Date,
+  limit: number,
+): Promise<IpBlock[]> {
   const cutoff = new Date(now.getTime() - ATTEMPT_WINDOW_MS);
-  const rows = db
+  const rows = await db
     .select({ ipKey: loginAttempts.ipKey })
     .from(loginAttempts)
-    .where(gt(loginAttempts.occurredAt, cutoff))
-    .all();
+    .where(gt(loginAttempts.occurredAt, cutoff));
   const keys = [...new Set(rows.map((row) => row.ipKey))];
-  return keys
-    .flatMap((ipKey) => {
-      const blocked = ipBlockFromRows(ipKey, rowsForIp(db, ipKey, now), limit);
-      return blocked ? [blocked] : [];
-    })
+  return (
+    await Promise.all(
+      keys.map(async (ipKey) => {
+        const blocked = ipBlockFromRows(ipKey, await rowsForIp(db, ipKey, now), limit);
+        return blocked ? [blocked] : [];
+      }),
+    )
+  )
+    .flat()
     .sort((a, b) => a.ipKey.localeCompare(b.ipKey));
 }
 
 /** Shared insertion point for future CAPTCHA and honeypot stages. */
-export function recordIpFailure(
+export async function recordIpFailure(
   db: AppDb,
   input: { ipKey: string; kind: 'CAPTCHA' | 'HONEYPOT'; now: Date },
-): void {
-  db.insert(loginAttempts)
-    .values({
-      loginNormalized: null,
-      ipKey: input.ipKey,
-      kind: input.kind,
-      outcome: 'FAILED',
-      occurredAt: input.now,
-      resolvedAt: input.now,
-    })
-    .run();
+): Promise<void> {
+  await db.insert(loginAttempts).values({
+    loginNormalized: null,
+    ipKey: input.ipKey,
+    kind: input.kind,
+    outcome: 'FAILED',
+    occurredAt: input.now,
+    resolvedAt: input.now,
+  });
 }
 
 /** Appends an administrator account reset marker without deleting the audit history. */
-export function clearAccount(db: Pick<AppDb, 'insert'>, loginNormalized: string, now: Date): void {
-  db.insert(loginAttempts)
-    .values({
-      loginNormalized,
-      ipKey: 'local-admin',
-      kind: 'MARKER',
-      outcome: 'CLEARED',
-      occurredAt: now,
-      resolvedAt: now,
-    })
-    .run();
+export async function clearAccount(
+  db: Pick<AppDb, 'insert'>,
+  loginNormalized: string,
+  now: Date,
+): Promise<void> {
+  await db.insert(loginAttempts).values({
+    loginNormalized,
+    ipKey: 'local-admin',
+    kind: 'MARKER',
+    outcome: 'CLEARED',
+    occurredAt: now,
+    resolvedAt: now,
+  });
 }
 
 /** Appends an IP-level reset marker. Repeating the operation is intentionally harmless. */
-export function clearIpBlock(db: Pick<AppDb, 'insert'>, ipKey: string, now: Date): void {
-  db.insert(loginAttempts)
-    .values({
-      loginNormalized: null,
-      ipKey,
-      kind: 'MARKER',
-      outcome: 'CLEARED',
-      occurredAt: now,
-      resolvedAt: now,
-    })
-    .run();
+export async function clearIpBlock(
+  db: Pick<AppDb, 'insert'>,
+  ipKey: string,
+  now: Date,
+): Promise<void> {
+  await db.insert(loginAttempts).values({
+    loginNormalized: null,
+    ipKey,
+    kind: 'MARKER',
+    outcome: 'CLEARED',
+    occurredAt: now,
+    resolvedAt: now,
+  });
 }
 
 export interface PasswordChangeAttemptInput {
@@ -365,34 +375,33 @@ export interface PasswordChangeAttemptInput {
   maxAttempts: number;
 }
 
-export function reservePasswordChangeAttempt(
+export async function reservePasswordChangeAttempt(
   db: AppDb,
   input: PasswordChangeAttemptInput,
-): CredentialAttemptReservation {
-  return db.transaction(
-    (tx) => {
-      const attempts = active(
-        afterLastKindReset(rowsForLogin(tx, input.loginNormalized, input.now), 'PASSWORD_CHANGE'),
-      );
-      const until = lockedUntil(attempts, input.maxAttempts);
-      if (until) return { status: 'locked' as const, lockedUntil: until };
+): Promise<CredentialAttemptReservation> {
+  return await db.transaction(async (tx) => {
+    const attempts = active(
+      afterLastKindReset(
+        await rowsForLogin(tx, input.loginNormalized, input.now),
+        'PASSWORD_CHANGE',
+      ),
+    );
+    const until = lockedUntil(attempts, input.maxAttempts);
+    if (until) return { status: 'locked' as const, lockedUntil: until };
 
-      const [attempt] = tx
-        .insert(loginAttempts)
-        .values({
-          loginNormalized: input.loginNormalized,
-          ipKey: input.ipKey,
-          kind: 'PASSWORD_CHANGE',
-          outcome: 'PENDING',
-          occurredAt: input.now,
-        })
-        .returning({ id: loginAttempts.id })
-        .all();
-      if (!attempt) throw new Error('password-change reservation was not inserted');
-      return { status: 'reserved' as const, attemptId: attempt.id };
-    },
-    { behavior: 'immediate' },
-  );
+    const [attempt] = await tx
+      .insert(loginAttempts)
+      .values({
+        loginNormalized: input.loginNormalized,
+        ipKey: input.ipKey,
+        kind: 'PASSWORD_CHANGE',
+        outcome: 'PENDING',
+        occurredAt: input.now,
+      })
+      .returning({ id: loginAttempts.id });
+    if (!attempt) throw new Error('password-change reservation was not inserted');
+    return { status: 'reserved' as const, attemptId: attempt.id };
+  });
 }
 
 export interface ResolvePasswordChangeContext {
@@ -403,54 +412,53 @@ export interface ResolvePasswordChangeContext {
   userAgent?: string | null;
 }
 
-export function resolvePasswordChangeAttempt(
+export async function resolvePasswordChangeAttempt(
   db: AppDb,
   attemptId: string,
   outcome: 'FAILED' | 'SUCCESS',
   ctx: ResolvePasswordChangeContext,
-): { lockedUntil?: Date } {
-  const result = db.transaction<{
+): Promise<{ lockedUntil?: Date }> {
+  const result = await db.transaction<{
     lockedUntil?: Date;
     transitioned?: boolean;
     loginNormalized?: string;
     ipKey?: string;
-  }>(
-    (tx) => {
-      const attempt = tx.select().from(loginAttempts).where(eq(loginAttempts.id, attemptId)).get();
-      if (
-        !attempt ||
-        attempt.loginNormalized === null ||
-        attempt.kind !== 'PASSWORD_CHANGE' ||
-        attempt.outcome !== 'PENDING'
-      ) {
-        throw new Error('password-change reservation is missing or already resolved');
-      }
+  }>(async (tx) => {
+    const attempt = (
+      await tx.select().from(loginAttempts).where(eq(loginAttempts.id, attemptId))
+    )[0];
+    if (
+      !attempt ||
+      attempt.loginNormalized === null ||
+      attempt.kind !== 'PASSWORD_CHANGE' ||
+      attempt.outcome !== 'PENDING'
+    ) {
+      throw new Error('password-change reservation is missing or already resolved');
+    }
 
-      tx.update(loginAttempts)
-        .set({ outcome, resolvedAt: ctx.now })
-        .where(eq(loginAttempts.id, attemptId))
-        .run();
-      if (outcome === 'SUCCESS') return {};
+    await tx
+      .update(loginAttempts)
+      .set({ outcome, resolvedAt: ctx.now })
+      .where(eq(loginAttempts.id, attemptId));
+    if (outcome === 'SUCCESS') return {};
 
-      const failures = afterLastKindReset(
-        rowsForLogin(tx, attempt.loginNormalized, ctx.now),
-        'PASSWORD_CHANGE',
-      ).filter((row) => row.outcome === 'FAILED');
-      const until = lockedUntil(failures, ctx.maxAttempts);
-      const transitioned = failures.length === ctx.maxAttempts;
-      if (transitioned) revokeAllForUser(tx, ctx.userId);
-      return {
-        ...(until && { lockedUntil: until }),
-        transitioned,
-        loginNormalized: attempt.loginNormalized,
-        ipKey: attempt.ipKey,
-      };
-    },
-    { behavior: 'immediate' },
-  );
+    const failures = afterLastKindReset(
+      await rowsForLogin(tx, attempt.loginNormalized, ctx.now),
+      'PASSWORD_CHANGE',
+    ).filter((row) => row.outcome === 'FAILED');
+    const until = lockedUntil(failures, ctx.maxAttempts);
+    const transitioned = failures.length === ctx.maxAttempts;
+    if (transitioned) await revokeAllForUser(tx, ctx.userId);
+    return {
+      ...(until && { lockedUntil: until }),
+      transitioned,
+      loginNormalized: attempt.loginNormalized,
+      ipKey: attempt.ipKey,
+    };
+  });
 
   if (result.lockedUntil && result.transitioned) {
-    recordSecurityEvent(db, {
+    await recordSecurityEvent(db, {
       type: 'CHANGE_PASSWORD_BRUTE_FORCE',
       requestId: ctx.requestId,
       ipKey: result.ipKey,

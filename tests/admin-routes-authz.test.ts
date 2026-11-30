@@ -21,8 +21,8 @@ const FORBIDDEN = '{"error":{"code":"AUTH_FORBIDDEN","message":"Brak uprawnień"
 
 setUpSharedTestDb();
 let ids: Record<string, string>;
-beforeEach(() => {
-  ids = seedWorld(db);
+beforeEach(async () => {
+  ids = await seedWorld(db);
   vi.spyOn(console, 'info').mockImplementation(() => undefined);
 });
 
@@ -76,7 +76,7 @@ describe.each(targets)('$label (SEC-15, SEC-16)', ({ route, method, module }) =>
   });
 
   it.each(REFUSED)('answers $who with 403 and no resource data', async ({ login }) => {
-    const client = createApiClient().signIn(signInAs(db, ids[login] as string));
+    const client = createApiClient().signIn(await signInAs(db, ids[login] as string));
 
     const response = await client.request(module, method, url, options);
     const body = await response.text();
@@ -86,7 +86,7 @@ describe.each(targets)('$label (SEC-15, SEC-16)', ({ route, method, module }) =>
   });
 
   it('lets the Administrator through the guard', async () => {
-    const client = createApiClient().signIn(signInAs(db, ids.ADMIN as string));
+    const client = createApiClient().signIn(await signInAs(db, ids.ADMIN as string));
 
     const response = await client.request(module, method, url, options);
 

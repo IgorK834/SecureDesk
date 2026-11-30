@@ -18,9 +18,9 @@ import * as listRoute from './route';
 setUpSharedTestDb();
 let ids: Record<string, string>;
 
-beforeEach(() => {
-  ids = seedWorld(db);
-  db.transaction((tx) => seedHoneytokens(tx));
+beforeEach(async () => {
+  ids = await seedWorld(db);
+  await db.transaction(async (tx) => await seedHoneytokens(tx));
   clearAlertDispatchers();
   vi.stubEnv('NODE_ENV', 'test');
   vi.stubEnv('CANARY_ALERTS_ENABLED', 'true');
@@ -35,9 +35,9 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-const asUser = (login?: string): ApiClient => {
+const asUser = async (login?: string): Promise<ApiClient> => {
   const client = createApiClient();
-  if (login) client.signIn(signInAs(db, ids[login] as string));
+  if (login) client.signIn(await signInAs(db, ids[login] as string));
   return client;
 };
 
@@ -47,7 +47,7 @@ describe('GET /api/admin/honeytokens', () => {
     vi.stubEnv('CANARY_DECOY_AWS_ACCESS_KEY_ID', 'private-access-value');
     vi.stubEnv('CANARY_DECOY_AWS_SECRET_ACCESS_KEY', 'private-secret-value');
 
-    const response = await asUser('ADMIN').get(listRoute, '/api/admin/honeytokens');
+    const response = await (await asUser('ADMIN')).get(listRoute, '/api/admin/honeytokens');
     const text = await response.text();
     const body = JSON.parse(text) as { items: Record<string, unknown>[] };
 
@@ -69,7 +69,7 @@ describe('GET /api/admin/honeytokens', () => {
   });
 
   it.each(['manager1', 'employee1', 'guest1'])('%s receives 403', async (login) => {
-    expect((await asUser(login).get(listRoute, '/api/admin/honeytokens')).status).toBe(403);
+    expect((await (await asUser(login)).get(listRoute, '/api/admin/honeytokens')).status).toBe(403);
   });
 });
 
@@ -78,13 +78,15 @@ describe('POST /api/admin/honeytokens/:id/test', () => {
     vi.stubEnv(ACCOUNT_TRAP_ALERT_ENV, 'http://canary-stub.test/test-alert');
     const fetchStub = vi.fn(async () => new Response(null, { status: 204 }));
     vi.stubGlobal('fetch', fetchStub);
-    const before = db.select().from(honeytokens).where(eq(honeytokens.id, ACCOUNT_TRAP_ID)).get();
+    const before = (
+      await db.select().from(honeytokens).where(eq(honeytokens.id, ACCOUNT_TRAP_ID))
+    )[0];
 
-    const response = await asUser('ADMIN').post(
-      testRoute,
-      `/api/admin/honeytokens/${ACCOUNT_TRAP_ID}/test`,
-      { params: { id: ACCOUNT_TRAP_ID } },
-    );
+    const response = await (
+      await asUser('ADMIN')
+    ).post(testRoute, `/api/admin/honeytokens/${ACCOUNT_TRAP_ID}/test`, {
+      params: { id: ACCOUNT_TRAP_ID },
+    });
     await flushPendingAlerts();
 
     expect(response.status).toBe(202);
@@ -92,11 +94,9 @@ describe('POST /api/admin/honeytokens/:id/test', () => {
     expect(fetchStub).toHaveBeenCalledOnce();
     const [, init] = fetchStub.mock.calls[0] as unknown as [URL, RequestInit];
     expect((init.headers as Record<string, string>)['user-agent']).toMatch(/Honeytoken.*TEST/);
-    const event = db
-      .select()
-      .from(securityEvents)
-      .where(eq(securityEvents.type, 'HONEYTOKEN_TESTED'))
-      .get();
+    const event = (
+      await db.select().from(securityEvents).where(eq(securityEvents.type, 'HONEYTOKEN_TESTED'))
+    )[0];
     expect(event).toMatchObject({
       severity: 'INFO',
       honeytokenId: ACCOUNT_TRAP_ID,
@@ -108,7 +108,7 @@ describe('POST /api/admin/honeytokens/:id/test', () => {
       trapKind: 'ACCOUNT_TRAP',
     });
     expect(
-      db.select().from(honeytokens).where(eq(honeytokens.id, ACCOUNT_TRAP_ID)).get(),
+      (await db.select().from(honeytokens).where(eq(honeytokens.id, ACCOUNT_TRAP_ID)))[0],
     ).toMatchObject({
       triggerCount: before?.triggerCount,
       lastTriggeredAt: before?.lastTriggeredAt,
@@ -118,14 +118,18 @@ describe('POST /api/admin/honeytokens/:id/test', () => {
   it('refuses other roles and an unknown id', async () => {
     expect(
       (
-        await asUser('manager1').post(testRoute, `/api/admin/honeytokens/${ACCOUNT_TRAP_ID}/test`, {
+        await (
+          await asUser('manager1')
+        ).post(testRoute, `/api/admin/honeytokens/${ACCOUNT_TRAP_ID}/test`, {
           params: { id: ACCOUNT_TRAP_ID },
         })
       ).status,
     ).toBe(403);
     expect(
       (
-        await asUser('ADMIN').post(testRoute, '/api/admin/honeytokens/missing/test', {
+        await (
+          await asUser('ADMIN')
+        ).post(testRoute, '/api/admin/honeytokens/missing/test', {
           params: { id: 'missing' },
         })
       ).status,

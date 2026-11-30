@@ -13,8 +13,8 @@ export const POST = defineRoute({
   auth: { stages: ['FULLY_AUTHENTICATED'], permission: PERMISSIONS.USERS_RESET_TOTP },
   params: UserParams,
   body: z.object({}).strict(),
-  handler: ({ params, audit }) => {
-    resetTotpForUser(db, params.id, audit);
+  handler: async ({ params, audit }) => {
+    await resetTotpForUser(db, params.id, audit);
     return new Response(null, { status: 204, headers: { 'Cache-Control': 'no-store' } });
   },
 });

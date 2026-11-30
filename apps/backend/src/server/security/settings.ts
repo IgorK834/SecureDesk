@@ -34,8 +34,8 @@ export const DEFAULT_SECURITY_SETTINGS: SecuritySettings = {
  * (for example a shorter idle timeout) applies to already open sessions immediately. A database
  * without the settings row behaves as if it held the defaults.
  */
-export function readSecuritySettings(db: Pick<AppDb, 'select'>): SecuritySettings {
-  const row = db.select().from(securitySettings).get();
+export async function readSecuritySettings(db: Pick<AppDb, 'select'>): Promise<SecuritySettings> {
+  const row = (await db.select().from(securitySettings))[0];
   if (!row) return DEFAULT_SECURITY_SETTINGS;
   return {
     minPasswordLength: row.minPasswordLength,

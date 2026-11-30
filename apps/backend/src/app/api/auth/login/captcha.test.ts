@@ -57,49 +57,49 @@ function post(captcha?: { challengeId: string; answer: string }) {
   );
 }
 
-function issue() {
-  return issueInternalChallenge(
+async function issue() {
+  return await issueInternalChallenge(
     db,
     { purpose: 'login', ipKey: 'unknown', now: fakeClock.now() },
     env,
   );
 }
 
-function proof(challenge: ReturnType<typeof issue>, answer = challenge.expectedAnswer) {
+function proof(challenge: Awaited<ReturnType<typeof issue>>, answer = challenge.expectedAnswer) {
   return { challengeId: challenge.publicChallenge.challengeId, answer };
 }
 
-function attempts() {
-  return db.select().from(loginAttempts).all();
+async function attempts() {
+  return await db.select().from(loginAttempts);
 }
 
 describe('POST /api/auth/login CAPTCHA precondition', () => {
   it('returns CAPTCHA_REQUIRED before password verification or account-lock reservation (SEC-40)', async () => {
-    insertUser(db, { login: 'employee1', passwordHash });
+    await insertUser(db, { login: 'employee1', passwordHash });
 
     const response = await post();
 
     expect(response.status).toBe(400);
     expect((await response.json()).error.code).toBe('CAPTCHA_REQUIRED');
     expect(verifyPassword).not.toHaveBeenCalled();
-    expect(attempts()).toMatchObject([
+    expect(await attempts()).toMatchObject([
       { loginNormalized: null, kind: 'CAPTCHA', outcome: 'FAILED', ipKey: 'unknown' },
     ]);
   });
 
   it('rejects wrong, expired and already-used challenges against the IP only (SEC-41)', async () => {
-    insertUser(db, { login: 'employee1', passwordHash });
+    await insertUser(db, { login: 'employee1', passwordHash });
 
-    const wrong = issue();
+    const wrong = await issue();
     const wrongAnswer = wrong.expectedAnswer === 'AAAAAA' ? 'BBBBBB' : 'AAAAAA';
     expect((await post(proof(wrong, wrongAnswer))).status).toBe(403);
 
-    const expired = issue();
+    const expired = await issue();
     fakeClock.advance(121_000);
     expect((await post(proof(expired))).status).toBe(403);
 
     fakeClock.set(T0);
-    const used = issue();
+    const used = await issue();
     const provider = new InternalCaptchaProvider(db, env);
     await expect(
       provider.verify(proof(used), { purpose: 'login', ipKey: 'unknown', now: T0 }),
@@ -107,32 +107,28 @@ describe('POST /api/auth/login CAPTCHA precondition', () => {
     expect((await post(proof(used))).status).toBe(403);
 
     expect(verifyPassword).not.toHaveBeenCalled();
-    expect(attempts()).toHaveLength(3);
-    expect(attempts()).toEqual(
+    expect(await attempts()).toHaveLength(3);
+    expect(await attempts()).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ loginNormalized: null, kind: 'CAPTCHA', outcome: 'FAILED' }),
       ]),
     );
-    expect(attempts().every((attempt) => attempt.loginNormalized === null)).toBe(true);
-    expect(
-      db
-        .select()
-        .from(securityEvents)
-        .all()
-        .map((event) => event.type),
-    ).toContain('CAPTCHA_FAILED');
+    expect((await attempts()).every((attempt) => attempt.loginNormalized === null)).toBe(true);
+    expect((await db.select().from(securityEvents)).map((event) => event.type)).toContain(
+      'CAPTCHA_FAILED',
+    );
   });
 
   it('lets a fresh reversed answer reach generic credential handling and account counting', async () => {
-    insertUser(db, { login: 'employee1', passwordHash });
-    const challenge = issue();
+    await insertUser(db, { login: 'employee1', passwordHash });
+    const challenge = await issue();
 
     const response = await post(proof(challenge));
 
     expect(response.status).toBe(401);
     expect((await response.json()).error.code).toBe('AUTH_INVALID_CREDENTIALS');
     expect(verifyPassword).toHaveBeenCalledOnce();
-    expect(attempts()).toMatchObject([
+    expect(await attempts()).toMatchObject([
       {
         loginNormalized: 'employee1',
         kind: 'CREDENTIAL',

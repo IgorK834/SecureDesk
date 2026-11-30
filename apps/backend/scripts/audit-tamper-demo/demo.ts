@@ -1,22 +1,17 @@
-import {
-  chmodSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from 'node:fs';
+import { chmodSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
-import { auditAnchorPath } from '../../src/server/audit/anchor';
-import { appendAuditEntry } from '../../src/server/audit/append';
-import { type AuditVerification, verifyAuditChain } from '../../src/server/audit/verify';
+import { randomUUID } from 'node:crypto';
+import {
+  canonicalDetails,
+  canonicalize,
+  computeEntryHash,
+  GENESIS_HASH,
+} from '../../src/server/audit/chain';
+import { inspectAuditRow } from '../../src/server/audit/verify';
 import { resolveDbPath } from '../../src/server/db/config';
-import { type AppDb, createDb } from '../../src/server/db/connection';
-import { runMigrations } from '../../src/server/db/migrate';
-import { type AuditLogRow, auditLog } from '../../src/server/db/schema';
+import type { AuditLogRow } from '../../src/server/db/schema';
 
 function demoSource(env: NodeJS.ProcessEnv): string {
   if (env.NODE_ENV === 'production')
@@ -38,91 +33,103 @@ function demoSource(env: NodeJS.ProcessEnv): string {
 type Output = (line: string) => void;
 const appendOnly = 'audit_log is append-only';
 
-function appendExample(
-  db: Parameters<typeof appendAuditEntry>[0],
-  sample: number,
-  alternate = false,
-) {
-  return appendAuditEntry(db, {
-    actorType: 'SYSTEM',
+function makeSample(seq: number, prevHash: string, alternate = false): AuditLogRow {
+  const content = {
+    seq,
+    id: randomUUID(),
+    occurredAt: new Date().toISOString(),
+    actorType: 'SYSTEM' as const,
+    actorUserId: null,
+    actorLogin: null,
+    subjectLogin: null,
+    subjectRef: null,
+    ip: null,
     action: 'AUTH_LOGIN_FAILURE',
-    outcome: 'FAILURE',
-    details: { reason: alternate ? 'ACCOUNT_LOCKED' : 'BAD_CREDENTIALS' },
-    requestId: 'audit-demo-' + sample,
-  });
+    outcome: 'FAILURE' as const,
+    description: 'Sign-in refused.',
+    details: canonicalDetails({ reason: alternate ? 'ACCOUNT_LOCKED' : 'BAD_CREDENTIALS' }),
+    requestId: 'audit-demo-' + seq,
+  };
+  return { ...content, prevHash, entryHash: computeEntryHash(prevHash, canonicalize(content)) };
 }
 
-/** These probes target one synthetic row on the private backup. */
-function demonstrateTriggers(db: AppDb, print: Output): void {
-  db.transaction((tx) => {
-    const { seq } = appendExample(tx, 0);
-    for (const [name, sql] of [
-      ['UPDATE', 'UPDATE audit_log SET description = description WHERE seq = ?'],
-      ['DELETE', 'DELETE FROM audit_log WHERE seq = ?'],
-    ] as const) {
-      try {
-        db.$client.prepare(sql).run(seq);
-      } catch (error) {
-        if (error instanceof Error && error.message === appendOnly) {
-          print(name + ' blocked: ' + appendOnly);
-          continue;
-        }
-        throw error;
+function demonstrateTriggers(db: Database.Database, print: Output): void {
+  const { seq: head, entry_hash: hash } = db
+    .prepare<[], { seq: number; entry_hash: string }>(
+      'SELECT seq, entry_hash FROM audit_log ORDER BY seq DESC LIMIT 1',
+    )
+    .get() ?? { seq: 0, entry_hash: GENESIS_HASH };
+  const row = makeSample(head + 1, hash);
+  db.prepare(
+    `INSERT INTO audit_log
+    (seq,id,occurred_at,actor_type,action,description,outcome,details,request_id,prev_hash,entry_hash)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+  ).run(
+    row.seq,
+    row.id,
+    row.occurredAt,
+    row.actorType,
+    row.action,
+    row.description,
+    row.outcome,
+    row.details,
+    row.requestId,
+    row.prevHash,
+    row.entryHash,
+  );
+  for (const [name, statement] of [
+    ['UPDATE', 'UPDATE audit_log SET description = description WHERE seq = ?'],
+    ['DELETE', 'DELETE FROM audit_log WHERE seq = ?'],
+  ] as const) {
+    try {
+      db.prepare(statement).run(row.seq);
+    } catch (error) {
+      if (error instanceof Error && error.message === appendOnly) {
+        print(name + ' blocked: ' + appendOnly);
+        continue;
       }
-      throw new Error(
-        name + ' succeeded on the E2E backup. Check that its audit triggers are installed.',
-      );
+      throw error;
     }
-  });
-}
-
-function printResult(print: Output, label: string, result: AuditVerification): void {
-  const details =
-    result.status === 'TAMPERED'
-      ? ' seq=' + result.firstProblem.seq + ' ' + result.firstProblem.kind
-      : ' checked=' + result.checkedEntries;
-  const warnings = result.warnings.length ? ' ' + result.warnings.join(' ') : '';
-  print(label + ': ' + result.status + details + warnings);
-}
-
-async function createFixture(filename: string, alternate = false) {
-  const db = createDb(filename);
-  try {
-    runMigrations(db);
-    const rows = [1, 2, 3].map((seq) => appendExample(db, seq, alternate && seq === 1));
-    return {
-      rows,
-      anchor: readFileSync(auditAnchorPath(filename)!),
-      result: await verifyAuditChain(db),
-    };
-  } finally {
-    db.$client.close();
+    throw new Error(
+      name + ' succeeded on the E2E backup. Check that its audit triggers are installed.',
+    );
   }
 }
 
-/** Import known synthetic history through INSERTs. The append-only triggers stay installed. */
-async function verifyFixture(filename: string, rows: AuditLogRow[], witness?: Buffer) {
-  const db = createDb(filename);
-  try {
-    runMigrations(db);
-    db.insert(auditLog).values(rows).run();
-    if (witness) {
-      const destination = auditAnchorPath(filename)!;
-      mkdirSync(path.dirname(destination), { recursive: true, mode: 0o700 });
-      writeFileSync(destination, witness, { mode: 0o600, flag: 'wx' });
-    }
-    return await verifyAuditChain(db);
-  } finally {
-    db.$client.close();
+function samples(alternate = false): AuditLogRow[] {
+  const rows: AuditLogRow[] = [];
+  for (let seq = 1; seq <= 3; seq++) {
+    rows.push(makeSample(seq, rows.at(-1)?.entryHash ?? GENESIS_HASH, alternate && seq === 1));
   }
+  return rows;
+}
+
+function printVerification(
+  print: Output,
+  label: string,
+  rows: AuditLogRow[],
+  anchor?: AuditLogRow,
+) {
+  let seq = 0;
+  let hash = GENESIS_HASH;
+  let anchored = !anchor;
+  for (const row of rows) {
+    const problem = inspectAuditRow(row, seq, hash);
+    if (problem) {
+      print(label + ': TAMPERED seq=' + row.seq + ' ' + problem);
+      return;
+    }
+    seq = row.seq;
+    hash = row.entryHash;
+    if (anchor?.seq === seq) anchored = anchor.entryHash === hash;
+  }
+  if (!anchored) print(label + ': TAMPERED seq=' + anchor?.seq + ' HEAD_MISMATCH');
+  else print(label + ': INTACT checked=' + rows.length + (anchor ? '' : ' HEAD_ANCHOR_MISSING'));
 }
 
 export async function runAuditTamperDemo(env: NodeJS.ProcessEnv, print: Output): Promise<void> {
   const source = demoSource(env);
   const scratch = mkdtempSync(path.join(tmpdir(), 'securedesk-audit-demo-'));
-  const previousAnchor = process.env.AUDIT_ANCHOR_PATH;
-  // Each generated file uses an anchor local to this private directory.
-  process.env.AUDIT_ANCHOR_PATH = '';
   try {
     const copy = path.join(scratch, 'e2e-backup.sqlite');
     const reader = new Database(source, { readonly: true, fileMustExist: true });
@@ -132,63 +139,44 @@ export async function runAuditTamperDemo(env: NodeJS.ProcessEnv, print: Output):
     } finally {
       reader.close();
     }
-    const db = createDb(copy);
+    const db = new Database(copy);
     try {
       demonstrateTriggers(db, print);
     } finally {
-      db.$client.close();
+      db.close();
     }
 
-    const baseline = await createFixture(path.join(scratch, 'baseline.sqlite'));
-    const { rows, anchor } = baseline;
-    const name = (file: string) => path.join(scratch, file + '.sqlite');
-
-    printResult(print, '1 Changed field before', baseline.result);
+    const rows = samples();
+    const anchor = rows.at(-1)!;
     const changed = rows.map((row) =>
       row.seq === 2 ? { ...row, description: 'Synthetic edit' } : row,
     );
-    printResult(
+    printVerification(print, '1 Changed field before', rows, anchor);
+    printVerification(print, '1 Changed field after', changed, anchor);
+    printVerification(print, '2 Middle entry before', rows, anchor);
+    printVerification(
       print,
-      '1 Changed field after',
-      await verifyFixture(name('changed'), changed, anchor),
+      '2 Middle entry after',
+      rows.filter((row) => row.seq !== 2),
+      anchor,
     );
-
-    printResult(print, '2 Middle entry before', baseline.result);
-    const middle = rows.filter((row) => row.seq !== 2);
-    printResult(print, '2 Middle entry after', await verifyFixture(name('middle'), middle, anchor));
-
-    printResult(print, '3 Tail before', baseline.result);
-    const tail = rows.slice(0, -1);
-    printResult(
+    printVerification(print, '3 Tail before', rows, anchor);
+    printVerification(print, '3 Tail after, chain only', rows.slice(0, -1));
+    printVerification(print, '3 Tail after, original anchor', rows.slice(0, -1), anchor);
+    const alternate = samples(true);
+    printVerification(print, '4 Alternate synthetic history before', rows, anchor);
+    printVerification(print, '4 Alternate history after, chain only', alternate);
+    printVerification(print, '4 Alternate history after, original anchor', alternate, anchor);
+    printVerification(
       print,
-      '3 Tail after, chain only',
-      await verifyFixture(name('trimmed-chain'), tail),
+      '4 Alternate history after, paired local anchor',
+      alternate,
+      alternate.at(-1),
     );
-    printResult(
-      print,
-      '3 Tail after, original anchor',
-      await verifyFixture(name('trimmed-anchored'), tail, anchor),
-    );
-
-    printResult(print, '4 Alternate synthetic history before', baseline.result);
-    const alternate = await createFixture(name('alternate'), true);
-    printResult(
-      print,
-      '4 Alternate history after, chain only',
-      await verifyFixture(name('alternate-chain'), alternate.rows),
-    );
-    printResult(
-      print,
-      '4 Alternate history after, original anchor',
-      await verifyFixture(name('alternate-witness'), alternate.rows, anchor),
-    );
-    printResult(print, '4 Alternate history after, paired local anchor', alternate.result);
     print(
       'An off-host copy of the original anchor can distinguish the two internally valid histories.',
     );
   } finally {
-    if (previousAnchor === undefined) delete process.env.AUDIT_ANCHOR_PATH;
-    else process.env.AUDIT_ANCHOR_PATH = previousAnchor;
     rmSync(scratch, { recursive: true, force: true });
   }
 }

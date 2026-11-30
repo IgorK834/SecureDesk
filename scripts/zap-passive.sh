@@ -22,9 +22,12 @@ trap cleanup EXIT
 compose up --build --wait --wait-timeout 120
 frontend=$(compose ps --quiet frontend)
 docker network connect --alias frontend "$network" "$frontend"
+app_secrets=$(docker inspect "$(compose ps -q backend)" --format '{{range .Mounts}}{{if eq .Destination "/app-secrets"}}{{.Name}}{{end}}{{end}}')
+test -n "$app_secrets"
 sessions=$(compose run --rm --no-deps -T -e SECUREDESK_ZAP_FIXTURE=1 \
+  -v "$app_secrets:/app-secrets:ro" \
   -v "$PWD/deploy/zap/session-fixture.ts:/app/apps/backend/scripts/zap-fixture.ts:ro" \
-  --entrypoint node seed --import tsx apps/backend/scripts/zap-fixture.ts)
+  --entrypoint node seed --env-file=/app-secrets/application.env --import tsx apps/backend/scripts/zap-fixture.ts)
 guest=$(printf '%s' "$sessions" | jq -er '.guest1 | select(test("^sd_session=[A-Za-z0-9_-]{43}$"))')
 manager=$(printf '%s' "$sessions" | jq -er '.manager1 | select(test("^sd_session=[A-Za-z0-9_-]{43}$"))')
 sed -e "s/ZAP_GUEST_SESSION/$guest/" -e "s/ZAP_MANAGER_SESSION/$manager/" \

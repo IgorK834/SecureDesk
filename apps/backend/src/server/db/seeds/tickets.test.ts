@@ -19,31 +19,34 @@ const ACCOUNTS: [login: string, roleId: RoleId][] = [
   ['guest2', ROLES.GUEST],
 ];
 
-beforeEach(() => {
-  db = createMigratedDb();
+beforeEach(async () => {
+  db = await createMigratedDb();
   ids = Object.fromEntries(
-    ACCOUNTS.map(([login, roleId]) => [login, insertUser(db, { login, roleId })]),
+    await Promise.all(
+      ACCOUNTS.map(
+        async ([login, roleId]) => [login, await insertUser(db, { login, roleId })] as const,
+      ),
+    ),
   );
 });
-afterEach(() => db.$client.close());
+afterEach(async () => await db.$client.end());
 
-const run = () => db.transaction((tx) => seedTickets(tx));
-const stored = () =>
-  db
+const run = async () => await db.transaction(async (tx) => await seedTickets(tx));
+const stored = async () =>
+  await db
     .select({
       id: tickets.id,
       by: tickets.createdByUserId,
       to: tickets.assignedToUserId,
       status: tickets.status,
     })
-    .from(tickets)
-    .all();
+    .from(tickets);
 
 describe('seedTickets', () => {
-  it('creates the five demo tickets, each related to the seed accounts in its own way', () => {
-    expect(run()).toBe(5);
+  it('creates the five demo tickets, each related to the seed accounts in its own way', async () => {
+    expect(await run()).toBe(5);
 
-    const byId = Object.fromEntries(stored().map((row) => [row.id, row]));
+    const byId = Object.fromEntries((await stored()).map((row) => [row.id, row]));
     const of = (key: keyof typeof DEMO_TICKETS) => byId[DEMO_TICKETS[key].id];
     expect(of('guest1Unassigned')).toMatchObject({ by: ids.guest1, to: null });
     expect(of('guest2ToEmployee1')).toMatchObject({ by: ids.guest2, to: ids.employee1 });
@@ -58,35 +61,37 @@ describe('seedTickets', () => {
     }
   });
 
-  it('covers every status, so a list shows more than one kind', () => {
-    run();
+  it('covers every status, so a list shows more than one kind', async () => {
+    await run();
 
-    expect(new Set(stored().map((row) => row.status))).toEqual(
+    expect(new Set((await stored()).map((row) => row.status))).toEqual(
       new Set(['OPEN', 'IN_PROGRESS', 'RESOLVED']),
     );
   });
 
-  it('creates nothing the second time and does not undo changes made since', () => {
-    run();
-    db.update(tickets)
+  it('creates nothing the second time and does not undo changes made since', async () => {
+    await run();
+    await db
+      .update(tickets)
       .set({ status: 'RESOLVED', assignedToUserId: ids.employee2 })
-      .where(eq(tickets.id, DEMO_TICKETS.guest1Unassigned.id))
-      .run();
+      .where(eq(tickets.id, DEMO_TICKETS.guest1Unassigned.id));
 
-    expect(run()).toBe(0);
+    expect(await run()).toBe(0);
 
-    expect(stored()).toHaveLength(5);
-    expect(stored().find((row) => row.id === DEMO_TICKETS.guest1Unassigned.id)).toMatchObject({
+    expect(await stored()).toHaveLength(5);
+    expect(
+      (await stored()).find((row) => row.id === DEMO_TICKETS.guest1Unassigned.id),
+    ).toMatchObject({
       status: 'RESOLVED',
       to: ids.employee2,
     });
   });
 
-  it('fails loudly, and writes nothing, when a seed account is missing', () => {
-    db.$client.exec("DELETE FROM users WHERE login = 'guest2'");
+  it('fails loudly, and writes nothing, when a seed account is missing', async () => {
+    await db.$client.query("DELETE FROM users WHERE login = 'guest2'");
 
-    expect(() => run()).toThrow(/unknown account "guest2"/);
-    expect(stored()).toEqual([]);
+    await expect((async () => await run())()).rejects.toThrow(/unknown account "guest2"/);
+    expect(await stored()).toEqual([]);
   });
 
   it('writes plain text only: no markup that a page could render', () => {
@@ -101,7 +106,7 @@ describe('seedDatabase and the demo tickets', () => {
     const result = await seedDatabase(db);
 
     expect(result.ticketsCreated).toBe(0);
-    expect(stored()).toEqual([]);
+    expect(await stored()).toEqual([]);
   });
 
   it('adds them when asked, reports how many, and adds none on a second run', async () => {
@@ -110,6 +115,6 @@ describe('seedDatabase and the demo tickets', () => {
 
     expect(first.ticketsCreated).toBe(5);
     expect(second.ticketsCreated).toBe(0);
-    expect(stored()).toHaveLength(5);
+    expect(await stored()).toHaveLength(5);
   });
 });

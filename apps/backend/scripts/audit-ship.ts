@@ -1,19 +1,18 @@
 import { lokiPushEndpoint, shipAuditToLoki } from '../src/server/audit/ship-loki';
-import { resolveDbPath } from '../src/server/db/config';
-import { createDb } from '../src/server/db/connection';
+import { db, verifyDatabaseConnection, closeDatabase } from '../src/server/db/client';
 
 async function main(): Promise<void> {
   if (!lokiPushEndpoint()) {
     console.log('Loki shipping is disabled.');
     return;
   }
-  const db = createDb(resolveDbPath());
   try {
+    await verifyDatabaseConnection();
     const result = await shipAuditToLoki(db);
     console.log(JSON.stringify(result));
     process.exitCode = result.status === 'complete' ? 0 : 1;
   } finally {
-    db.$client.close();
+    await closeDatabase();
   }
 }
 

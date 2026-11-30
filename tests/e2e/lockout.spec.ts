@@ -1,33 +1,24 @@
-import Database from 'better-sqlite3';
+import { withE2eDatabase } from './database';
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
-import {
-  E2E_DATABASE_PATH,
-  MODULE_2_EVIDENCE_DIR,
-  credentials,
-  login,
-  submitLogin,
-} from './helpers';
+import { MODULE_2_EVIDENCE_DIR, credentials, login, submitLogin } from './helpers';
 
-function clearAttempts(): string {
-  const database = new Database(E2E_DATABASE_PATH);
-  try {
-    database.prepare('DELETE FROM login_attempts').run();
-    return (
-      database.prepare("SELECT id FROM users WHERE login_normalized = 'employee1'").get() as {
-        id: string;
-      }
-    ).id;
-  } finally {
-    database.close();
-  }
+async function clearAttempts(): Promise<string> {
+  return withE2eDatabase(async (client) => {
+    await client.query('DELETE FROM login_attempts');
+    const { rows } = await client.query<{ id: string }>(
+      "SELECT id FROM users WHERE login_normalized = 'employee1'",
+    );
+    if (!rows[0]) throw new Error('The test employee is missing.');
+    return rows[0].id;
+  });
 }
 
 test('SEC-31/SEC-38: five failures show the countdown and an administrator unlocks the account', async ({
   browser,
   page,
 }) => {
-  const employeeId = clearAttempts();
+  const employeeId = await clearAttempts();
   for (let attempt = 1; attempt <= 5; attempt++) {
     await submitLogin(page, {
       login: credentials().employee.login,
