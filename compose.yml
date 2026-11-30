@@ -141,7 +141,7 @@ services:
     ports: ['127.0.0.1:8081:8080']
   mail:
     profiles: [mail]
-    image: axllent/mailpit:v1.29
+    image: axllent/mailpit:v1.33
     cap_drop: [ALL]
     ports: ['127.0.0.1:8025:8025']
   av:
