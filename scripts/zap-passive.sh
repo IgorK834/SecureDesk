@@ -1,6 +1,13 @@
 #!/bin/sh
 set -eu
 
+plan=deploy/zap/passive.yml
+requests=$(sed -n 's/^[[:space:]]*-[[:space:]]*url:[[:space:]]*//p' "$plan")
+if [ -z "$requests" ] || printf '%s\n' "$requests" | grep -Eqv '^http://frontend:8080/[[:alnum:]_/-]*$'; then
+  echo 'The passive baseline accepts only requests to the isolated Compose frontend.' >&2
+  exit 1
+fi
+
 project=securedesk-zap-$$
 network="$project-internal"
 report_dir=${1:?Specify the report directory}
@@ -31,7 +38,7 @@ sessions=$(compose run --rm --no-deps -T -e SECUREDESK_ZAP_FIXTURE=1 \
 guest=$(printf '%s' "$sessions" | jq -er '.guest1 | select(test("^sd_session=[A-Za-z0-9_-]{43}$"))')
 manager=$(printf '%s' "$sessions" | jq -er '.manager1 | select(test("^sd_session=[A-Za-z0-9_-]{43}$"))')
 sed -e "s/ZAP_GUEST_SESSION/$guest/" -e "s/ZAP_MANAGER_SESSION/$manager/" \
-  deploy/zap/passive.yml > "$work/plan.yml"
+  "$plan" > "$work/plan.yml"
 chmod 0644 "$work/plan.yml"
 
 # Fixed Compose-only destination and ordinary GET requests in the checked-in plan.
@@ -54,7 +61,7 @@ test "$zap_status" -eq 0
 jq -e --rawfile accepted deploy/zap/zap-rules.tsv '
   ($accepted | split("\n") | map(select(length > 0 and (startswith("#") | not)))) as $rules |
   ($rules | all(test("^[0-9]+\t[^[:space:]].*"))) and
-  (.site | length > 0) and
+  (.site | length > 0 and all(.[]; .["@name"] == "http://frontend:8080")) and
   ([.site[].alerts[]? | select((.riskcode | tostring) == "3") | .pluginid | tostring] -
     ($rules | map(split("\t")[0])) | length == 0)
 ' "$work/baseline.json" >/dev/null

@@ -181,8 +181,8 @@ the generated development passwords, use `docker compose run --rm --no-deps --en
 apps/backend/.local/initial-credentials.txt` in a private terminal. The credential file is mounted
 only by the seed service and has mode 0600.
 
-The backend, frontend and database tools run as non-root with read-only root filesystems and no
-Linux capabilities. The ARM64 backend image measured 392 MB with `docker image inspect`. Local
+The default services run as non-root with read-only root filesystems and no Linux capabilities.
+The ARM64 backend image measured 381 MB with `docker image inspect`. Local
 development secrets are generated into separate volumes for the bootstrap, migrator and application
 roles. Supply your own application overrides in an
 untracked `.env.compose` when needed. The Docker build excludes environment files and local data.
@@ -192,4 +192,5 @@ The demo creates a dedicated PostgreSQL data volume. To preserve existing SQLite
 imported database.
 
 The optional `observability`, `idp`, `mail` and `av` profiles start Loki and Grafana, Keycloak,
-Mailpit and ClamAV respectively. The `database` profile starts Redis alongside the default stack.
+Mailpit and ClamAV respectively. PostgreSQL and Redis start with the default stack and use private
+Compose networking.

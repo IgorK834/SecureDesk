@@ -8,12 +8,14 @@ origin="http://localhost:${SECUREDESK_HTTP_PORT:-8080}"
 curl --fail --silent --show-error "$origin/api/health" | jq -e '.status == "ok"' >/dev/null
 curl --fail --silent --show-error "$origin/login" | grep -q '<app-root'
 
-for service in init migrate seed backend frontend; do
+for service in init postgres migrate seed backend redis frontend; do
   container=$(compose ps --all --quiet "$service")
   docker inspect "$container" | jq -e '.[0] |
-    (.Config.User | test("^(1000:1000|10001:10001)$")) and
+    (.Config.User | test("^[1-9][0-9]*:[1-9][0-9]*$")) and
     .HostConfig.ReadonlyRootfs and (.HostConfig.CapDrop | index("ALL") != null)' >/dev/null
 done
+
+test "$(compose exec -T redis redis-cli ping)" = PONG
 
 compose exec -T postgres sh -ec '
   query="SELECT count(*) FROM tickets"

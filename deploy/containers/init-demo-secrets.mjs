@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, chownSync, readFileSync, writeFileSync } from 'node:fs';
 
 function ensureFile(filename, contents) {
   try {
@@ -13,6 +13,11 @@ const random = () => randomBytes(32).toString('hex');
 const roles = ['POSTGRES_PASSWORD', 'SECUREDESK_MIGRATOR_PASSWORD', 'SECUREDESK_APP_PASSWORD'];
 const bootstrap = '/postgres-secrets/roles.env';
 ensureFile(bootstrap, roles.map((key) => `${key}=${random()}\n`).join(''));
+// PostgreSQL runs as UID/GID 70 and mounts only the bootstrap volume.
+chownSync('/postgres-secrets', -1, 70);
+chownSync(bootstrap, -1, 70);
+chmodSync('/postgres-secrets', 0o750);
+chmodSync(bootstrap, 0o640);
 const [postgres, migrator, app] = readFileSync(bootstrap, 'utf8')
   .trim()
   .split('\n')

@@ -3,6 +3,7 @@ images:
   frontend: ghcr.io/igork834/securedesk-frontend:v0.2.0
   dbTools: ghcr.io/igork834/securedesk-db-tools:v0.2.0
   pullPolicy: IfNotPresent
+imagePullSecrets: []
 existingSecret: securedesk-app
 existingMigratorSecret: securedesk-migrator
 externalPostgresCidr: ''

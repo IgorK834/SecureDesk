@@ -328,15 +328,20 @@ describe('scheduled verification with disposable database and alert file', () =>
 
   it('can retry on the next write when a manual verification is already running', async () => {
     for (let i = 0; i < 4; i++) await appendAuditEntry(db, input);
-    const blocker = await db.$client.connect();
-    await blocker.query('BEGIN');
-    await blocker.query('LOCK TABLE audit_log IN ACCESS SHARE MODE');
+    const scheduledConnection = await createDb(filename);
+    // Keep the manual verifier waiting for its own pool while the scheduler reads
+    // through a separate pool connected to the same database.
+    const blockers = await Promise.all(
+      Array.from({ length: db.$client.options.max }, () => db.$client.connect()),
+    );
     const manual = verifyAuditChain(db, { batchSize: 1 });
-    const second = verifyIfDue(db);
-    await blocker.query('ROLLBACK');
-    blocker.release();
-    expect(await second).toBeUndefined();
-    await manual;
+    try {
+      expect(await verifyIfDue(scheduledConnection)).toBeUndefined();
+    } finally {
+      blockers.forEach((client) => client.release());
+      await manual;
+      await scheduledConnection.$client.end();
+    }
     expect(await verifyIfDue(db)).toMatchObject({ status: 'INTACT', checkedEntries: 4 });
   });
 
