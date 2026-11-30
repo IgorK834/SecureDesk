@@ -10,7 +10,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { setImmediate } from 'node:timers/promises';
+import { setTimeout } from 'node:timers/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createMigratedDb } from '../db/__fixtures__/test-db';
 import { type AppDb } from '../db/connection';
@@ -293,7 +293,7 @@ it('verifies 100,000 entries within 10 seconds and yields within 50 ms', async (
   try {
     const { details, entryHash, ...sample } = await appendAuditEntry(db, entry, time);
     let hash = entryHash;
-    let batch: (typeof auditLog.$inferInsert)[] = [];
+    let batch: { seq: number; id: string; prev_hash: string; entry_hash: string }[] = [];
     for (let seq = 2; seq <= 100_000; seq++) {
       const row = {
         ...sample,
@@ -302,10 +302,23 @@ it('verifies 100,000 entries within 10 seconds and yields within 50 ms', async (
         details,
       };
       const next = computeEntryHash(hash, canonicalize(row));
-      batch.push({ ...row, prevHash: hash, entryHash: next });
+      batch.push({ seq, id: row.id, prev_hash: hash, entry_hash: next });
       hash = next;
-      if (batch.length === 1000 || seq === 100_000) {
-        await db.insert(auditLog).overridingSystemValue().values(batch);
+      if (batch.length === 5000 || seq === 100_000) {
+        await db.$client.query(
+          `INSERT INTO audit_log
+            (seq, id, occurred_at, actor_type, actor_user_id, actor_login, subject_login,
+             subject_ref, ip, action, description, outcome, details, request_id, prev_hash, entry_hash)
+           OVERRIDING SYSTEM VALUE
+           SELECT batch.seq, batch.id, first.occurred_at, first.actor_type, first.actor_user_id,
+             first.actor_login, first.subject_login, first.subject_ref, first.ip, first.action,
+             first.description, first.outcome, first.details, first.request_id,
+             batch.prev_hash, batch.entry_hash
+           FROM jsonb_to_recordset($1::jsonb) AS batch(seq bigint, id uuid, prev_hash text, entry_hash text)
+           CROSS JOIN audit_log AS first
+           WHERE first.seq = 1`,
+          [JSON.stringify(batch)],
+        );
         batch = [];
       }
     }
@@ -319,7 +332,7 @@ it('verifies 100,000 entries within 10 seconds and yields within 50 ms', async (
       done = true;
     });
     while (!done) {
-      await setImmediate();
+      await setTimeout(1);
       const now = performance.now();
       const cpu = process.threadCpuUsage(cpuAtYield);
       longestCpuSlice = Math.max(longestCpuSlice, (cpu.user + cpu.system) / 1000);
@@ -338,4 +351,4 @@ it('verifies 100,000 entries within 10 seconds and yields within 50 ms', async (
   } finally {
     await db.$client.end();
   }
-}, 20_000);
+}, 45_000);

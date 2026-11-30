@@ -28,10 +28,10 @@ WORKDIR /app
 # The standalone server needs Node and its traced modules, without npm or build tools.
 COPY --from=dependencies /usr/local/bin/node /usr/local/bin/node
 COPY --from=build --chown=1000:1000 /app/apps/backend/.next/standalone ./
-# Pick up PAM security fixes when the Debian slim base has not been refreshed yet.
+# Pick up security fixes when the Debian slim base has not been refreshed yet.
 # hadolint ignore=DL3008
 RUN apt-get update && apt-get install -y --no-install-recommends --only-upgrade \
-      libpam-modules libpam-modules-bin libpam-runtime libpam0g \
+      libpam-modules libpam-modules-bin libpam-runtime libpam0g libzstd1 zlib1g \
     && rm -rf /var/lib/apt/lists/* \
     && install -d -m 0700 -o 1000 -g 1000 /data /data/audit /data/alerts
 USER 1000:1000
