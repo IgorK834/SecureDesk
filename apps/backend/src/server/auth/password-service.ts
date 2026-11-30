@@ -10,6 +10,7 @@ import {
 } from '../security/attempt-tracker';
 import { readSecuritySettings } from '../security/settings';
 import { verifyCaptchaOrThrow, type CaptchaVerificationContext } from '../security/captcha';
+import { csrfCookie } from '../security/csrf';
 import { clock } from '../time/clock';
 import { normalizeLogin } from '../users/login';
 import { type Profile, toProfile } from '../users/mappers';
@@ -51,8 +52,10 @@ export interface PasswordChangeResult {
   user: Profile;
   authStage: 'FULLY_AUTHENTICATED' | 'TOTP_CHALLENGE';
   /** The only copy of the new token: for the cookie, never to be stored or logged. */
-  session: { id: string; token: string; expiresAt: Date };
+  session: { id: string; token: string; expiresAt: Date; csrf: ReturnType<typeof csrfCookie> };
 }
+
+type PasswordChangeSession = CreatedSession & { csrf: ReturnType<typeof csrfCookie> };
 
 export interface PasswordChangeContext {
   ip: string;
@@ -224,7 +227,7 @@ async function sessionAfterPasswordChange(
   user: UserRow,
   audit: AuditContext,
   kind: 'INITIAL' | 'ORDINARY' | 'EXPIRED',
-): Promise<CreatedSession> {
+): Promise<PasswordChangeSession> {
   await revokeAllForUser(tx, user.id);
   const session = await createSession(tx, user.id, nextStage(user));
   await audit.record(tx, {
@@ -233,10 +236,13 @@ async function sessionAfterPasswordChange(
     details: { kind },
     subject: { subjectLogin: user.loginNormalized },
   });
-  return session;
+  return {
+    ...session,
+    csrf: csrfCookie(session.session.id, session.session.expiresAt),
+  };
 }
 
-function toResult(user: UserRow, created: CreatedSession): PasswordChangeResult {
+function toResult(user: UserRow, created: PasswordChangeSession): PasswordChangeResult {
   return {
     user: toProfile(user),
     authStage: nextStage(user),
@@ -244,6 +250,7 @@ function toResult(user: UserRow, created: CreatedSession): PasswordChangeResult 
       id: created.session.id,
       token: created.token,
       expiresAt: created.session.expiresAt,
+      csrf: created.csrf,
     },
   };
 }
