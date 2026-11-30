@@ -7,6 +7,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -227,14 +228,14 @@ describe('scheduled verification with disposable database and alert file', () =>
       'Modified',
       row.seq,
     ]);
-    const anchor = db.anchorFile!;
-    const original = readFileSync(anchor, 'utf8');
-    vi.stubEnv('ALERT_FILE_PATH', anchor);
+    mkdirSync(dirname(alertFile), { mode: 0o700 });
+    const original = 'existing file';
+    writeFileSync(alertFile, original, { mode: 0o644 });
     expect(await verifyIfDue(db)).toMatchObject({ status: 'TAMPERED' });
     await flushPendingAlerts();
     expect(await detections()).toHaveLength(1);
     expect((await events())[0]).toMatchObject({ severity: 'CRITICAL', alertStatus: 'FAILED' });
-    expect(readFileSync(anchor, 'utf8')).toBe(original);
+    expect(readFileSync(alertFile, 'utf8')).toBe(original);
     expect(
       (await db.$client.query('SELECT count(*)::int AS count FROM audit_log')).rows[0]?.count,
     ).toBeGreaterThan(0);

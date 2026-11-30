@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { Pool } from 'pg';
 import { type AppDb, createDb } from '../../apps/backend/src/server/db/connection';
+import { privateFilePath } from '../../apps/backend/src/server/security/private-file';
 
 let admin: Pool | undefined;
 const allocations = new Map<string, Promise<string>>();
@@ -49,7 +50,11 @@ export async function createTestDb(
     (filename === ':memory:'
       ? undefined
       : path.join(path.dirname(filename), 'audit', path.basename(filename) + '.head-anchor.json'));
-  const db = createDb(databaseUrl('DATABASE_MIGRATOR_URL', database), afterAuditCommit, anchor);
+  const db = createDb(
+    databaseUrl('DATABASE_MIGRATOR_URL', database),
+    afterAuditCommit,
+    anchor ? privateFilePath(anchor, 'AUDIT_ANCHOR_PATH') : undefined,
+  );
   connections.add(db);
   return db;
 }

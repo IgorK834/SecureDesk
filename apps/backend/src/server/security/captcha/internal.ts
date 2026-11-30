@@ -1,6 +1,7 @@
 import { createHmac, randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
 import { and, count, eq, gt, isNull, lte } from 'drizzle-orm';
 import * as opentype from 'opentype.js';
+import { z } from 'zod';
 import type { AppDb } from '../../db/connection';
 import { captchaChallenges } from '../../db/schema';
 import { ATKINSON_HYPERLEGIBLE_BOLD_LATIN_WOFF_BASE64 } from './atkinson-hyperlegible-font';
@@ -16,6 +17,7 @@ export const INTERNAL_CAPTCHA_LENGTH = 6;
 export const INTERNAL_CAPTCHA_TTL_MS = 120_000;
 export const INTERNAL_CAPTCHA_GLOBAL_CAP = 1_000;
 export const INTERNAL_CAPTCHA_INSTRUCTION = 'Type the characters in reverse order';
+const challengeIdSchema = z.uuidv4();
 
 type Env = Readonly<Record<string, string | undefined>>;
 
@@ -167,6 +169,9 @@ export class InternalCaptchaProvider implements CaptchaProvider {
   ): Promise<CaptchaVerificationResult> {
     const supplied = normalizedAnswer(input);
     if (!supplied) return { ok: false, reason: 'MISSING' };
+    if (!challengeIdSchema.safeParse(supplied.challengeId).success) {
+      return { ok: false, reason: 'INVALID' };
+    }
 
     const consumed = await this.db
       .update(captchaChallenges)

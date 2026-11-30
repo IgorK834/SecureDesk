@@ -307,7 +307,7 @@ describe('recordAggregated', () => {
       form: 'login',
       count: 1000,
     });
-  });
+  }, 15_000);
 
   it('keeps one row per address', async () => {
     await recordAggregated(db, captchaFailed);

@@ -117,6 +117,9 @@ describe('InternalCaptchaProvider', () => {
       reason: 'MISSING',
     });
     await expect(
+      provider.verify({ challengeId: 'unknown', answer: 'ABC123' }, context),
+    ).resolves.toEqual({ ok: false, reason: 'INVALID' });
+    await expect(
       provider.verify(
         { challengeId: '00000000-0000-4000-8000-000000000099', answer: 'ABC123' },
         context,
