@@ -39,11 +39,11 @@ setUpSharedTestDb();
 const fakeClock = new FakeClock(T0);
 let ids: Record<string, string>;
 
-beforeEach(() => {
+beforeEach(async () => {
   fakeClock.set(T0);
   fakeClock.install();
-  ids = seedWorld(db);
-  db.transaction((tx) => seedSecuritySettings(tx)); // as `npm run db:seed` leaves the database
+  ids = await seedWorld(db);
+  await db.transaction(async (tx) => await seedSecuritySettings(tx)); // as `npm run db:seed` leaves the database
   vi.spyOn(console, 'info').mockImplementation(() => undefined);
   vi.mocked(verifyCaptchaOrThrow).mockResolvedValue();
 });
@@ -81,9 +81,12 @@ const SETTINGS_KEYS = [
   'sprayingDistinctLoginThreshold',
 ];
 
-const asUser = (login?: string, stage: AuthStage = 'FULLY_AUTHENTICATED'): ApiClient => {
+const asUser = async (
+  login?: string,
+  stage: AuthStage = 'FULLY_AUTHENTICATED',
+): Promise<ApiClient> => {
   const client = createApiClient();
-  if (login) client.signIn(signInAs(db, ids[login] as string, stage));
+  if (login) client.signIn(await signInAs(db, ids[login] as string, stage));
   return client;
 };
 
@@ -99,10 +102,10 @@ const apiLogin = (login: string, password: string) =>
   createApiClient().post(loginRoute, '/api/auth/login', { json: { login, password } });
 
 const body = async (response: Response) => JSON.parse(await response.text());
-const storedRow = () => db.select().from(securitySettings).get();
+const storedRow = async () => (await db.select().from(securitySettings))[0];
 /** Sets some settings the way the administrator would, and insists that it worked. */
 async function configure(patch: Record<string, unknown>) {
-  const response = await apiPatch(asUser('ADMIN'), patch);
+  const response = await apiPatch(await asUser('ADMIN'), patch);
   expect(response.status).toBe(200);
 }
 
@@ -110,7 +113,7 @@ async function configure(patch: Record<string, unknown>) {
 
 describe('GET /api/admin/security-settings', () => {
   it('lets the Administrator read the eight settings, uncacheable', async () => {
-    const response = await apiGet(asUser('ADMIN'));
+    const response = await apiGet(await asUser('ADMIN'));
 
     expect(response.status).toBe(200);
     expect(response.headers.get('cache-control')).toBe('no-store');
@@ -120,20 +123,20 @@ describe('GET /api/admin/security-settings', () => {
   });
 
   it('reads the defaults from a database that has no settings row at all', async () => {
-    db.delete(securitySettings).run();
+    await db.delete(securitySettings);
 
-    const response = await apiGet(asUser('ADMIN'));
+    const response = await apiGet(await asUser('ADMIN'));
 
     expect(await body(response)).toStrictEqual(DEFAULTS);
   });
 
   it('reads what is stored, at the moment of the request', async () => {
-    const admin = asUser('ADMIN');
+    const admin = await asUser('ADMIN');
     expect(await body(await apiGet(admin))).toStrictEqual(DEFAULTS);
 
-    db.update(securitySettings)
-      .set({ minPasswordLength: 18, passwordMaxAgeDays: 60, rejectPersonalDataInPassword: true })
-      .run();
+    await db
+      .update(securitySettings)
+      .set({ minPasswordLength: 18, passwordMaxAgeDays: 60, rejectPersonalDataInPassword: true });
 
     expect(await body(await apiGet(admin))).toStrictEqual({
       ...DEFAULTS,
@@ -146,7 +149,7 @@ describe('GET /api/admin/security-settings', () => {
   it.each(['manager1', 'manager2', 'employee1', 'employee2', 'guest1', 'guest2'])(
     '%s receives 403 and learns nothing about the settings',
     async (login) => {
-      const response = await apiGet(asUser(login));
+      const response = await apiGet(await asUser(login));
 
       expect(response.status).toBe(403);
       expect(await response.text()).toBe(FORBIDDEN);
@@ -154,14 +157,14 @@ describe('GET /api/admin/security-settings', () => {
   );
 
   it('answers an anonymous caller with 401', async () => {
-    const response = await apiGet(asUser());
+    const response = await apiGet(await asUser());
 
     expect(response.status).toBe(401);
     expect(await response.text()).toBe(NOT_SIGNED_IN);
   });
 
   it('refuses an Administrator session that must still change its password', async () => {
-    const response = await apiGet(asUser('ADMIN', 'INITIAL_PASSWORD_CHANGE'));
+    const response = await apiGet(await asUser('ADMIN', 'INITIAL_PASSWORD_CHANGE'));
 
     expect(response.status).toBe(403);
     expect(await response.text()).toContain(PASSWORD_CHANGE);
@@ -179,7 +182,7 @@ describe('PATCH /api/admin/security-settings: what it changes', () => {
     ['sprayingDistinctLoginThreshold', 25],
     ['securityEventRetentionDays', 30],
   ])('changes %s, answers with all eight and leaves the others alone', async (key, value) => {
-    const response = await apiPatch(asUser('ADMIN'), { [key]: value });
+    const response = await apiPatch(await asUser('ADMIN'), { [key]: value });
 
     expect(response.status).toBe(200);
     expect(response.headers.get('cache-control')).toBe('no-store');
@@ -189,7 +192,7 @@ describe('PATCH /api/admin/security-settings: what it changes', () => {
   });
 
   it('returns the persisted values on the next GET', async () => {
-    const admin = asUser('ADMIN');
+    const admin = await asUser('ADMIN');
     const patch = {
       minPasswordLength: 20,
       rejectPersonalDataInPassword: true,
@@ -203,12 +206,12 @@ describe('PATCH /api/admin/security-settings: what it changes', () => {
 
     await apiPatch(admin, patch);
 
-    expect(await body(await apiGet(asUser('ADMIN')))).toStrictEqual(patch);
-    expect(storedRow()).toMatchObject(patch);
+    expect(await body(await apiGet(await asUser('ADMIN')))).toStrictEqual(patch);
+    expect(await storedRow()).toMatchObject(patch);
   });
 
   it('keeps what an earlier change set when a later one names other settings', async () => {
-    const admin = asUser('ADMIN');
+    const admin = await asUser('ADMIN');
     await apiPatch(admin, { minPasswordLength: 20, sessionIdleTimeoutMinutes: 5 });
 
     await apiPatch(admin, { rejectPersonalDataInPassword: true });
@@ -222,17 +225,17 @@ describe('PATCH /api/admin/security-settings: what it changes', () => {
   });
 
   it('turns password expiry off again with null', async () => {
-    const admin = asUser('ADMIN');
+    const admin = await asUser('ADMIN');
     await apiPatch(admin, { passwordMaxAgeDays: 90 });
 
     const response = await apiPatch(admin, { passwordMaxAgeDays: null });
 
     expect((await body(response)).passwordMaxAgeDays).toBeNull();
-    expect(storedRow()?.passwordMaxAgeDays).toBeNull();
+    expect((await storedRow())?.passwordMaxAgeDays).toBeNull();
   });
 
   it('accepts the limits themselves', async () => {
-    const admin = asUser('ADMIN');
+    const admin = await asUser('ADMIN');
 
     for (const patch of [
       { minPasswordLength: 12, passwordMaxAgeDays: 1, sessionIdleTimeoutMinutes: 1 },
@@ -255,7 +258,7 @@ describe('PATCH /api/admin/security-settings: what it changes', () => {
   });
 
   it('is repeatable: sending the same values again succeeds and changes nothing', async () => {
-    const admin = asUser('ADMIN');
+    const admin = await asUser('ADMIN');
     await apiPatch(admin, { minPasswordLength: 16 });
 
     const again = await apiPatch(admin, { minPasswordLength: 16 });
@@ -267,21 +270,21 @@ describe('PATCH /api/admin/security-settings: what it changes', () => {
   it('records which administrator changed the settings, and when', async () => {
     fakeClock.set(new Date('2030-03-04T05:06:07.000Z'));
 
-    await apiPatch(asUser('ADMIN'), { minPasswordLength: 16 });
+    await apiPatch(await asUser('ADMIN'), { minPasswordLength: 16 });
 
-    expect(storedRow()).toMatchObject({
+    expect(await storedRow()).toMatchObject({
       updatedBy: ids.ADMIN,
       updatedAt: new Date('2030-03-04T05:06:07.000Z'),
     });
   });
 
   it('works on a database that has no settings row yet, creating it', async () => {
-    db.delete(securitySettings).run();
+    await db.delete(securitySettings);
 
-    const response = await apiPatch(asUser('ADMIN'), { sessionIdleTimeoutMinutes: 5 });
+    const response = await apiPatch(await asUser('ADMIN'), { sessionIdleTimeoutMinutes: 5 });
 
     expect(await body(response)).toStrictEqual({ ...DEFAULTS, sessionIdleTimeoutMinutes: 5 });
-    expect(db.select().from(securitySettings).all()).toHaveLength(1);
+    expect(await db.select().from(securitySettings)).toHaveLength(1);
   });
 });
 
@@ -333,16 +336,16 @@ describe('PATCH /api/admin/security-settings: what it refuses', () => {
       { sessionIdleTimeoutMinutes: 5, minPasswordLength: 11 },
     ],
   ])('refuses %s and changes nothing', async (_why, patch) => {
-    const before = storedRow();
+    const before = await storedRow();
 
-    await refused(await apiPatch(asUser('ADMIN'), patch));
+    await refused(await apiPatch(await asUser('ADMIN'), patch));
 
-    expect(storedRow()).toStrictEqual(before);
+    expect(await storedRow()).toStrictEqual(before);
   });
 
   it('refuses a body that is not JSON, and one that does not say it is', async () => {
-    const admin = asUser('ADMIN');
-    const before = storedRow();
+    const admin = await asUser('ADMIN');
+    const before = await storedRow();
 
     await refused(
       await admin.patch(settingsRoute, '/api/admin/security-settings', {
@@ -366,42 +369,42 @@ describe('PATCH /api/admin/security-settings: what it refuses', () => {
     );
     await refused(await admin.patch(settingsRoute, '/api/admin/security-settings'), 415);
 
-    expect(storedRow()).toStrictEqual(before);
+    expect(await storedRow()).toStrictEqual(before);
   });
 
   it.each(['manager1', 'employee1', 'guest1'])(
     '%s receives 403 and the settings do not change',
     async (login) => {
-      const before = storedRow();
+      const before = await storedRow();
 
-      const response = await apiPatch(asUser(login), { minPasswordLength: 20 });
+      const response = await apiPatch(await asUser(login), { minPasswordLength: 20 });
 
       expect(response.status).toBe(403);
       expect(await response.text()).toBe(FORBIDDEN);
-      expect(storedRow()).toStrictEqual(before);
+      expect(await storedRow()).toStrictEqual(before);
     },
   );
 
   it('answers an anonymous caller with 401 and changes nothing', async () => {
-    const before = storedRow();
+    const before = await storedRow();
 
-    const response = await apiPatch(asUser(), { minPasswordLength: 20 });
+    const response = await apiPatch(await asUser(), { minPasswordLength: 20 });
 
     expect(response.status).toBe(401);
     expect(await response.text()).toBe(NOT_SIGNED_IN);
-    expect(storedRow()).toStrictEqual(before);
+    expect(await storedRow()).toStrictEqual(before);
   });
 
   it('refuses an Administrator session that must still change its password', async () => {
-    const before = storedRow();
+    const before = await storedRow();
 
-    const response = await apiPatch(asUser('ADMIN', 'INITIAL_PASSWORD_CHANGE'), {
+    const response = await apiPatch(await asUser('ADMIN', 'INITIAL_PASSWORD_CHANGE'), {
       minPasswordLength: 20,
     });
 
     expect(response.status).toBe(403);
     expect(await response.text()).toContain(PASSWORD_CHANGE);
-    expect(storedRow()).toStrictEqual(before);
+    expect(await storedRow()).toStrictEqual(before);
   });
 });
 
@@ -417,25 +420,24 @@ beforeAll(async () => {
 });
 
 /** Gives employee1 (Katarzyna Wiśniewska) a password it can really use, last changed `ageMs` ago. */
-const givePassword = (ageMs = DAY_MS) =>
-  db
+const givePassword = async (ageMs = DAY_MS) =>
+  await db
     .update(users)
     .set({
       passwordHash: regularHash,
       passwordChangedAt: new Date(T0.getTime() - ageMs),
       mustChangePassword: false,
     })
-    .where(eq(users.id, ids.employee1 as string))
-    .run();
+    .where(eq(users.id, ids.employee1 as string));
 
 describe('the personal-data rule (rejectPersonalDataInPassword)', () => {
   // Contains the first name, in other letter case, inside an otherwise acceptable passphrase.
   const WITH_FIRST_NAME = 'My katarzyna passphrase 2030';
   const WITH_LAST_NAME = 'Quiet WIŚNIEWSKA river 2030';
-  beforeEach(() => givePassword());
+  beforeEach(async () => await givePassword());
 
   it('is off by default: a password containing the first name is accepted', async () => {
-    const response = await apiChangePassword(asUser('employee1'), WITH_FIRST_NAME);
+    const response = await apiChangePassword(await asUser('employee1'), WITH_FIRST_NAME);
 
     expect(response.status).toBe(200);
   });
@@ -443,7 +445,7 @@ describe('the personal-data rule (rejectPersonalDataInPassword)', () => {
   it('turning it on makes a password containing the first name fail validation', async () => {
     await configure({ rejectPersonalDataInPassword: true });
 
-    const response = await apiChangePassword(asUser('employee1'), WITH_FIRST_NAME);
+    const response = await apiChangePassword(await asUser('employee1'), WITH_FIRST_NAME);
 
     expect(response.status).toBe(400);
     const error = (await body(response)).error;
@@ -454,14 +456,14 @@ describe('the personal-data rule (rejectPersonalDataInPassword)', () => {
   it('turning it on also covers the last name', async () => {
     await configure({ rejectPersonalDataInPassword: true });
 
-    const response = await apiChangePassword(asUser('employee1'), WITH_LAST_NAME);
+    const response = await apiChangePassword(await asUser('employee1'), WITH_LAST_NAME);
 
     expect((await body(response)).error.details.violations).toStrictEqual(['CONTAINS_LAST_NAME']);
   });
 
   it('turning it off again makes the same password pass the personal-data rule', async () => {
     await configure({ rejectPersonalDataInPassword: true });
-    const employee = asUser('employee1');
+    const employee = await asUser('employee1');
     expect((await apiChangePassword(employee, WITH_FIRST_NAME)).status).toBe(400);
 
     await configure({ rejectPersonalDataInPassword: false });
@@ -473,7 +475,7 @@ describe('the personal-data rule (rejectPersonalDataInPassword)', () => {
   it('does not reject a password that contains no personal data, whatever the setting', async () => {
     await configure({ rejectPersonalDataInPassword: true });
 
-    const response = await apiChangePassword(asUser('employee1'), 'A brand new passphrase 1');
+    const response = await apiChangePassword(await asUser('employee1'), 'A brand new passphrase 1');
 
     expect(response.status).toBe(200);
   });
@@ -482,12 +484,12 @@ describe('the personal-data rule (rejectPersonalDataInPassword)', () => {
 describe('the minimum password length (minPasswordLength)', () => {
   const SIXTEEN = 'Quiet river blue'; // 16 characters, acceptable at the default of 12
   const TWENTY = 'Quiet river blue sky'; // 20 characters
-  beforeEach(() => givePassword());
+  beforeEach(async () => await givePassword());
 
   it('accepts the 16-character password at the default minimum', async () => {
     expect(SIXTEEN).toHaveLength(16);
 
-    const response = await apiChangePassword(asUser('employee1'), SIXTEEN);
+    const response = await apiChangePassword(await asUser('employee1'), SIXTEEN);
 
     expect(response.status).toBe(200);
   });
@@ -495,7 +497,7 @@ describe('the minimum password length (minPasswordLength)', () => {
   it('raising it makes the next password change enforce the new length', async () => {
     await configure({ minPasswordLength: 20 });
 
-    const response = await apiChangePassword(asUser('employee1'), SIXTEEN);
+    const response = await apiChangePassword(await asUser('employee1'), SIXTEEN);
 
     expect(response.status).toBe(400);
     expect((await body(response)).error.details.violations).toStrictEqual(['TOO_SHORT']);
@@ -505,14 +507,14 @@ describe('the minimum password length (minPasswordLength)', () => {
     expect(TWENTY).toHaveLength(20);
     await configure({ minPasswordLength: 20 });
 
-    const response = await apiChangePassword(asUser('employee1'), TWENTY);
+    const response = await apiChangePassword(await asUser('employee1'), TWENTY);
 
     expect(response.status).toBe(200);
   });
 
   it('lowering it back to 12 accepts the shorter password again', async () => {
     await configure({ minPasswordLength: 20 });
-    const employee = asUser('employee1');
+    const employee = await asUser('employee1');
     expect((await apiChangePassword(employee, SIXTEEN)).status).toBe(400);
 
     await configure({ minPasswordLength: 12 });
@@ -521,17 +523,17 @@ describe('the minimum password length (minPasswordLength)', () => {
   });
 
   it('cannot be lowered below 12, so no password shorter than 12 is ever accepted', async () => {
-    const weaken = await apiPatch(asUser('ADMIN'), { minPasswordLength: 11 });
+    const weaken = await apiPatch(await asUser('ADMIN'), { minPasswordLength: 11 });
 
     expect(weaken.status).toBe(400);
-    const response = await apiChangePassword(asUser('employee1'), 'Eleven char');
+    const response = await apiChangePassword(await asUser('employee1'), 'Eleven char');
     expect((await body(response)).error.details.violations).toContain('TOO_SHORT');
   });
 });
 
 describe('the idle timeout (sessionIdleTimeoutMinutes, SEC-23)', () => {
   it('lowering it expires a session that is already open, on its next request', async () => {
-    const employee = asUser('employee1'); // opened at T0, idle limit 15 minutes
+    const employee = await asUser('employee1'); // opened at T0, idle limit 15 minutes
     fakeClock.advance(10 * MINUTE_MS);
     expect((await apiMe(employee)).status).toBe(200); // control: alive after 10 idle minutes
     fakeClock.advance(10 * MINUTE_MS); // 10 minutes idle again
@@ -544,8 +546,8 @@ describe('the idle timeout (sessionIdleTimeoutMinutes, SEC-23)', () => {
   });
 
   it('is enforced to the millisecond: alive just under the new limit, dead at it', async () => {
-    const justUnder = asUser('employee1');
-    const atLimit = asUser('guest1');
+    const justUnder = await asUser('employee1');
+    const atLimit = await asUser('guest1');
     await configure({ sessionIdleTimeoutMinutes: 5 });
 
     fakeClock.advance(5 * MINUTE_MS - 1);
@@ -555,7 +557,7 @@ describe('the idle timeout (sessionIdleTimeoutMinutes, SEC-23)', () => {
   });
 
   it('leaves a session that was active within the new limit alone', async () => {
-    const employee = asUser('employee1');
+    const employee = await asUser('employee1');
     fakeClock.advance(10 * MINUTE_MS);
     await apiMe(employee); // activity at +10 minutes
     fakeClock.advance(2 * MINUTE_MS);
@@ -566,7 +568,7 @@ describe('the idle timeout (sessionIdleTimeoutMinutes, SEC-23)', () => {
   });
 
   it('raising it keeps a session alive that the old limit would have ended', async () => {
-    const employee = asUser('employee1');
+    const employee = await asUser('employee1');
     fakeClock.advance(14 * MINUTE_MS);
     await configure({ sessionIdleTimeoutMinutes: 60 }); // the administrator is active at +14
 
@@ -576,14 +578,14 @@ describe('the idle timeout (sessionIdleTimeoutMinutes, SEC-23)', () => {
   });
 
   it('without the change that same session is dead, which is what makes the test above prove something', async () => {
-    const employee = asUser('employee1');
+    const employee = await asUser('employee1');
     fakeClock.advance(20 * MINUTE_MS);
 
     expect((await apiMe(employee)).status).toBe(401);
   });
 
   it('raising it does not bring back a session that was already found expired', async () => {
-    const employee = asUser('employee1');
+    const employee = await asUser('employee1');
     fakeClock.advance(10 * MINUTE_MS);
     await configure({ sessionIdleTimeoutMinutes: 5 });
     expect((await apiMe(employee)).status).toBe(401); // found expired, and ended for good
@@ -591,16 +593,15 @@ describe('the idle timeout (sessionIdleTimeoutMinutes, SEC-23)', () => {
     await configure({ sessionIdleTimeoutMinutes: 60 });
 
     expect((await apiMe(employee)).status).toBe(401);
-    const rows = db
+    const rows = await db
       .select()
       .from(sessions)
-      .where(eq(sessions.userId, ids.employee1 as string))
-      .all();
+      .where(eq(sessions.userId, ids.employee1 as string));
     expect(rows.every((s) => s.revokedAt !== null)).toBe(true);
   });
 
   it('applies to the administrator too: a very short limit ends their own session', async () => {
-    const admin = asUser('ADMIN');
+    const admin = await asUser('ADMIN');
     await apiPatch(admin, { sessionIdleTimeoutMinutes: 1 });
 
     fakeClock.advance(MINUTE_MS);
@@ -613,13 +614,13 @@ describe('the maximum password age (passwordMaxAgeDays)', () => {
   const loginStage = async () => (await body(await apiLogin('employee1', REGULAR))).authStage;
 
   it('is off by default: a login with a very old password is fully authenticated', async () => {
-    givePassword(1000 * DAY_MS);
+    await givePassword(1000 * DAY_MS);
 
     expect(await loginStage()).toBe('FULLY_AUTHENTICATED');
   });
 
   it('setting it makes a login with an older password a PASSWORD_EXPIRED session', async () => {
-    givePassword(100 * DAY_MS);
+    await givePassword(100 * DAY_MS);
     await configure({ passwordMaxAgeDays: 90 });
 
     const response = await apiLogin('employee1', REGULAR);
@@ -629,7 +630,7 @@ describe('the maximum password age (passwordMaxAgeDays)', () => {
   });
 
   it('that session really is limited to what an expired password may do', async () => {
-    givePassword(100 * DAY_MS);
+    await givePassword(100 * DAY_MS);
     await configure({ passwordMaxAgeDays: 90 });
     const employee = createApiClient();
     await employee.post(loginRoute, '/api/auth/login', {
@@ -641,23 +642,23 @@ describe('the maximum password age (passwordMaxAgeDays)', () => {
   });
 
   it('a login with a password newer than the limit is fully authenticated', async () => {
-    givePassword(10 * DAY_MS);
+    await givePassword(10 * DAY_MS);
     await configure({ passwordMaxAgeDays: 90 });
 
     expect(await loginStage()).toBe('FULLY_AUTHENTICATED');
   });
 
   it('counts strictly more than the limit as expired: exactly 90 days old is still fine', async () => {
-    givePassword(90 * DAY_MS);
+    await givePassword(90 * DAY_MS);
     await configure({ passwordMaxAgeDays: 90 });
     expect(await loginStage()).toBe('FULLY_AUTHENTICATED');
 
-    givePassword(90 * DAY_MS + 1);
+    await givePassword(90 * DAY_MS + 1);
     expect(await loginStage()).toBe('PASSWORD_EXPIRED');
   });
 
   it('null disables it again', async () => {
-    givePassword(100 * DAY_MS);
+    await givePassword(100 * DAY_MS);
     await configure({ passwordMaxAgeDays: 90 });
     expect(await loginStage()).toBe('PASSWORD_EXPIRED');
 
@@ -667,7 +668,7 @@ describe('the maximum password age (passwordMaxAgeDays)', () => {
   });
 
   it('raising it lets the same old password in again', async () => {
-    givePassword(100 * DAY_MS);
+    await givePassword(100 * DAY_MS);
     await configure({ passwordMaxAgeDays: 90 });
     expect(await loginStage()).toBe('PASSWORD_EXPIRED');
 
@@ -677,7 +678,7 @@ describe('the maximum password age (passwordMaxAgeDays)', () => {
   });
 
   it('applies at the next login: a session that is already open keeps its stage', async () => {
-    givePassword(100 * DAY_MS);
+    await givePassword(100 * DAY_MS);
     const employee = createApiClient();
     await employee.post(loginRoute, '/api/auth/login', {
       json: { login: 'employee1', password: REGULAR },
@@ -690,7 +691,7 @@ describe('the maximum password age (passwordMaxAgeDays)', () => {
 });
 
 describe('the login-protection settings (Module 2, SEC-37)', () => {
-  const events = () => db.select().from(securityEvents).all();
+  const events = async () => await db.select().from(securityEvents);
 
   it('saves all eight settings in one request and reads them back', async () => {
     const all = {
@@ -704,20 +705,20 @@ describe('the login-protection settings (Module 2, SEC-37)', () => {
       securityEventRetentionDays: 200,
     };
 
-    const patched = await apiPatch(asUser('ADMIN'), all);
+    const patched = await apiPatch(await asUser('ADMIN'), all);
 
     expect(await body(patched)).toStrictEqual(all);
-    expect(await body(await apiGet(asUser('ADMIN')))).toStrictEqual(all);
+    expect(await body(await apiGet(await asUser('ADMIN')))).toStrictEqual(all);
   });
 
   it('applies a new failed-attempt limit to the very next read, with no cache in between', async () => {
-    expect(readSecuritySettings(db).maxFailedLoginAttempts).toBe(5);
+    expect((await readSecuritySettings(db)).maxFailedLoginAttempts).toBe(5);
 
     await configure({ maxFailedLoginAttempts: 12 });
 
-    expect(readSecuritySettings(db).maxFailedLoginAttempts).toBe(12);
+    expect((await readSecuritySettings(db)).maxFailedLoginAttempts).toBe(12);
     await configure({ maxFailedLoginAttempts: 3 });
-    expect(readSecuritySettings(db).maxFailedLoginAttempts).toBe(3);
+    expect((await readSecuritySettings(db)).maxFailedLoginAttempts).toBe(3);
   });
 
   it('refuses every limit outside its range, and the database would too', async () => {
@@ -733,30 +734,39 @@ describe('the login-protection settings (Module 2, SEC-37)', () => {
     ];
 
     for (const patch of outOfRange) {
-      expect((await apiPatch(asUser('ADMIN'), patch)).status, JSON.stringify(patch)).toBe(400);
-      expect(() => db.update(securitySettings).set(patch).run(), JSON.stringify(patch)).toThrow();
+      expect((await apiPatch(await asUser('ADMIN'), patch)).status, JSON.stringify(patch)).toBe(
+        400,
+      );
+      await expect(
+        (async () => await db.update(securitySettings).set(patch))(),
+        JSON.stringify(patch),
+      ).rejects.toThrow();
     }
-    expect(storedRow()).toMatchObject(DEFAULTS);
+    expect(await storedRow()).toMatchObject(DEFAULTS);
   });
 
   it.each(['manager1', 'employee1', 'guest1'])(
     '%s may neither read nor change them (403)',
     async (login) => {
-      expect((await apiGet(asUser(login))).status).toBe(403);
-      expect((await apiPatch(asUser(login), { maxFailedLoginAttempts: 10 })).status).toBe(403);
-      expect(storedRow()).toMatchObject(DEFAULTS);
-      expect(events()).toHaveLength(0);
+      expect((await apiGet(await asUser(login))).status).toBe(403);
+      expect((await apiPatch(await asUser(login), { maxFailedLoginAttempts: 10 })).status).toBe(
+        403,
+      );
+      expect(await storedRow()).toMatchObject(DEFAULTS);
+      expect(await events()).toHaveLength(0);
     },
   );
 
   it('records one SECURITY_SETTINGS_CHANGED event naming the keys and the administrator, not the values', async () => {
-    const response = await asUser('ADMIN').patch(settingsRoute, '/api/admin/security-settings', {
+    const response = await (
+      await asUser('ADMIN')
+    ).patch(settingsRoute, '/api/admin/security-settings', {
       json: { maxFailedLoginAttempts: 7, securityEventRetentionDays: 31 },
       headers: { 'user-agent': 'Vitest/1' },
     });
 
     expect(response.status).toBe(200);
-    expect(events()).toMatchObject([
+    expect(await events()).toMatchObject([
       {
         type: 'SECURITY_SETTINGS_CHANGED',
         severity: 'INFO',
@@ -765,16 +775,16 @@ describe('the login-protection settings (Module 2, SEC-37)', () => {
         alertStatus: 'NONE',
       },
     ]);
-    expect(JSON.parse((events()[0] as { details: string }).details)).toStrictEqual({
+    expect(JSON.parse(((await events())[0] as { details: string }).details)).toStrictEqual({
       adminId: ids.ADMIN,
       changedKeys: ['maxFailedLoginAttempts', 'securityEventRetentionDays'],
     });
   });
 
   it('records no event for a refused change', async () => {
-    await apiPatch(asUser('ADMIN'), { maxFailedLoginAttempts: 2 });
-    await apiPatch(asUser('ADMIN'), {});
+    await apiPatch(await asUser('ADMIN'), { maxFailedLoginAttempts: 2 });
+    await apiPatch(await asUser('ADMIN'), {});
 
-    expect(events()).toHaveLength(0);
+    expect(await events()).toHaveLength(0);
   });
 });

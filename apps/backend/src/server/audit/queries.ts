@@ -14,9 +14,9 @@ export function auditFilter({ user, action, outcome, from, to, fromSeq, toSeq }:
     pattern === undefined
       ? undefined
       : or(
-          sql`${auditLog.actorLogin} LIKE ${pattern} ESCAPE '\\'`,
-          sql`${auditLog.subjectLogin} LIKE ${pattern} ESCAPE '\\'`,
-          sql`${auditLog.actorUserId} LIKE ${pattern} ESCAPE '\\'`,
+          sql`${auditLog.actorLogin} ILIKE ${pattern} ESCAPE '\\'`,
+          sql`${auditLog.subjectLogin} ILIKE ${pattern} ESCAPE '\\'`,
+          sql`${auditLog.actorUserId}::text ILIKE ${pattern} ESCAPE '\\'`,
         ),
     action && inArray(auditLog.action, action),
     outcome && eq(auditLog.outcome, outcome),
@@ -47,61 +47,66 @@ function toAuditEntry(row: AuditLogRow) {
 
 const VIEW_INTERVAL_MS = 5 * 60 * 1000;
 
-function recordView(tx: AppTransaction, audit: AuditContext, sessionId: string): void {
+async function recordView(
+  tx: AppTransaction,
+  audit: AuditContext,
+  sessionId: string,
+): Promise<void> {
   const sessionRef = createHash('sha256').update(sessionId).digest('hex');
   const details = { sessionRef };
   const since = new Date(clock.now().getTime() - VIEW_INTERVAL_MS).toISOString();
-  const previous = tx
-    .select({ seq: auditLog.seq })
-    .from(auditLog)
-    .where(
-      and(
-        eq(auditLog.action, 'AUDIT_LOG_VIEWED'),
-        gt(auditLog.occurredAt, since),
-        eq(auditLog.details, canonicalDetails(details)),
-      ),
-    )
-    .limit(1)
-    .get();
-  if (!previous) audit.record(tx, { action: 'AUDIT_LOG_VIEWED', outcome: 'SUCCESS', details });
+  const previous = (
+    await tx
+      .select({ seq: auditLog.seq })
+      .from(auditLog)
+      .where(
+        and(
+          eq(auditLog.action, 'AUDIT_LOG_VIEWED'),
+          gt(auditLog.occurredAt, since),
+          eq(auditLog.details, canonicalDetails(details)),
+        ),
+      )
+      .limit(1)
+  )[0];
+  if (!previous)
+    await audit.record(tx, { action: 'AUDIT_LOG_VIEWED', outcome: 'SUCCESS', details });
 }
 
-export function listAuditEntries(
+export async function listAuditEntries(
   db: AppDb,
   query: AuditListRequest,
   audit: AuditContext,
   sessionId: string,
 ) {
-  return db.transaction(
-    (tx) => {
-      // Include the view entry in the first snapshot so the read itself cannot shift the next page.
-      recordView(tx, audit, sessionId);
-      const where = auditFilter(query);
-      const { page, pageSize } = query;
-      const { total } = tx.select({ total: count() }).from(auditLog).where(where).get()!;
-      const items = tx
+  return await db.transaction(async (tx) => {
+    // Include the view entry in the first snapshot so the read itself cannot shift the next page.
+    await recordView(tx, audit, sessionId);
+    const where = auditFilter(query);
+    const { page, pageSize } = query;
+    const { total } = (await tx.select({ total: count() }).from(auditLog).where(where))[0]!;
+    const items = (
+      await tx
         .select()
         .from(auditLog)
         .where(where)
         .orderBy(desc(auditLog.seq))
         .limit(pageSize)
         .offset((page - 1) * pageSize)
-        .all()
-        .map(toAuditEntry);
-      return { items, total, page, pageSize, actions: AUDIT_ACTION_CODES };
-    },
-    { behavior: 'immediate' },
-  );
+    ).map(toAuditEntry);
+    return { items, total, page, pageSize, actions: AUDIT_ACTION_CODES };
+  });
 }
 
-export function getAuditEntry(db: AppDb, seq: number, audit: AuditContext, sessionId: string) {
-  return db.transaction(
-    (tx) => {
-      const row = tx.select().from(auditLog).where(eq(auditLog.seq, seq)).get();
-      if (!row) throw new NotFoundError();
-      recordView(tx, audit, sessionId);
-      return toAuditEntry(row);
-    },
-    { behavior: 'immediate' },
-  );
+export async function getAuditEntry(
+  db: AppDb,
+  seq: number,
+  audit: AuditContext,
+  sessionId: string,
+) {
+  return await db.transaction(async (tx) => {
+    const row = (await tx.select().from(auditLog).where(eq(auditLog.seq, seq)))[0];
+    if (!row) throw new NotFoundError();
+    await recordView(tx, audit, sessionId);
+    return toAuditEntry(row);
+  });
 }

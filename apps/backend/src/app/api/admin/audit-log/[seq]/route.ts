@@ -12,6 +12,6 @@ export const GET = defineRoute({
   name: 'admin.audit_log.detail',
   auth: { stages: ['FULLY_AUTHENTICATED'], permission: PERMISSIONS.AUDIT_LOG_READ },
   params: AuditSeqParams,
-  handler: ({ params, audit, session }) =>
-    noStoreJson(getAuditEntry(db, params.seq, audit, session.session.id)),
+  handler: async ({ params, audit, session }) =>
+    noStoreJson(await getAuditEntry(db, params.seq, audit, session.session.id)),
 });

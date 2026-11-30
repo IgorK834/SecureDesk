@@ -16,7 +16,7 @@ export const dynamic = 'force-dynamic';
 export const GET = defineRoute({
   name: 'admin.security_settings.get',
   auth: { stages: ['FULLY_AUTHENTICATED'], permission: PERMISSIONS.SECURITY_SETTINGS_READ },
-  handler: () => noStoreJson(getSecuritySettings(db)),
+  handler: async () => noStoreJson(await getSecuritySettings(db)),
 });
 
 /**
@@ -31,9 +31,9 @@ export const PATCH = defineRoute({
   name: 'admin.security_settings.update',
   auth: { stages: ['FULLY_AUTHENTICATED'], permission: PERMISSIONS.SECURITY_SETTINGS_UPDATE },
   body: SecuritySettingsPatch,
-  handler: ({ request, requestId, session, body, audit, clientIp }) => {
-    const settings = updateSecuritySettings(db, session.user.id, body, audit);
-    recordSecurityEvent(db, {
+  handler: async ({ request, requestId, session, body, audit, clientIp }) => {
+    const settings = await updateSecuritySettings(db, session.user.id, body, audit);
+    await recordSecurityEvent(db, {
       type: 'SECURITY_SETTINGS_CHANGED',
       requestId,
       ipKey: clientIp.key,

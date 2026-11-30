@@ -49,34 +49,35 @@ const ACCOUNT = {
 };
 
 /** The account, deleted or not; "not found" only when there is no such row at all. */
-function findAccount(tx: AppTransaction, id: string) {
-  const account = tx.select(ACCOUNT).from(users).where(eq(users.id, id)).get();
+async function findAccount(tx: AppTransaction, id: string) {
+  const account = (await tx.select(ACCOUNT).from(users).where(eq(users.id, id)))[0];
   if (!account) throw new NotFoundError();
   return account;
 }
 
 /** The account, but a soft-deleted one counts as missing: it can no longer be managed. */
-export function findLiveAccount(tx: Pick<AppTransaction, 'select'>, id: string) {
-  const account = tx
-    .select(ACCOUNT)
-    .from(users)
-    .where(and(eq(users.id, id), isNull(users.deletedAt)))
-    .get();
+export async function findLiveAccount(tx: Pick<AppTransaction, 'select'>, id: string) {
+  const account = (
+    await tx
+      .select(ACCOUNT)
+      .from(users)
+      .where(and(eq(users.id, id), isNull(users.deletedAt)))
+  )[0];
   if (!account) throw new NotFoundError();
   return account;
 }
 
-function withProtectedAccountAudit<T>(
+async function withProtectedAccountAudit<T>(
   db: AppDb,
   audit: AuditContext,
   action: 'USER_BLOCKED' | 'USER_DELETED',
-  mutate: () => T,
-): T {
+  mutate: () => Promise<T>,
+): Promise<T> {
   try {
-    return mutate();
+    return await mutate();
   } catch (error) {
     if (error instanceof ApiError && error.code === 'PROTECTED_ACCOUNT') {
-      audit.record(
+      await audit.record(
         db,
         {
           action,
@@ -95,29 +96,30 @@ function withProtectedAccountAudit<T>(
  * Blocks the account and ends all of its sessions at once, so it loses access on its very next
  * request rather than at the idle timeout. The protected account cannot be blocked.
  */
-export function blockUser(
+export async function blockUser(
   db: AppDb,
   id: string,
   audit: AuditContext = systemAudit(),
-): AdminUserDto {
-  return withProtectedAccountAudit(db, audit, 'USER_BLOCKED', () =>
-    db.transaction(
-      (tx) => {
-        const account = findLiveAccount(tx, id);
+): Promise<AdminUserDto> {
+  return await withProtectedAccountAudit(
+    db,
+    audit,
+    'USER_BLOCKED',
+    async () =>
+      await db.transaction(async (tx) => {
+        const account = await findLiveAccount(tx, id);
         assertNotProtectedAccount(account);
 
-        tx.update(users).set({ isBlocked: true }).where(eq(users.id, id)).run();
-        revokeAllForUser(tx, id);
-        audit.record(tx, {
+        await tx.update(users).set({ isBlocked: true }).where(eq(users.id, id));
+        await revokeAllForUser(tx, id);
+        await audit.record(tx, {
           action: 'USER_BLOCKED',
           outcome: 'SUCCESS',
           details: {},
           subject: { subjectLogin: account.loginNormalized },
         });
-        return getUser(tx, id);
-      },
-      { behavior: 'immediate' },
-    ),
+        return await getUser(tx, id);
+      }),
   );
 }
 
@@ -125,51 +127,45 @@ export function blockUser(
  * Lets the account sign in again, and nothing more: sessions revoked by the block stay revoked,
  * and the password state (hash, forced change, expiry) is exactly as it was.
  */
-export function unblockUser(
+export async function unblockUser(
   db: AppDb,
   id: string,
   audit: AuditContext = systemAudit(),
-): AdminUserDto {
-  return db.transaction(
-    (tx) => {
-      const account = findLiveAccount(tx, id);
+): Promise<AdminUserDto> {
+  return await db.transaction(async (tx) => {
+    const account = await findLiveAccount(tx, id);
 
-      tx.update(users).set({ isBlocked: false }).where(eq(users.id, id)).run();
-      audit.record(tx, {
-        action: 'USER_UNBLOCKED',
-        outcome: 'SUCCESS',
-        details: {},
-        subject: { subjectLogin: account.loginNormalized },
-      });
-      return getUser(tx, id);
-    },
-    { behavior: 'immediate' },
-  );
+    await tx.update(users).set({ isBlocked: false }).where(eq(users.id, id));
+    await audit.record(tx, {
+      action: 'USER_UNBLOCKED',
+      outcome: 'SUCCESS',
+      details: {},
+      subject: { subjectLogin: account.loginNormalized },
+    });
+    return await getUser(tx, id);
+  });
 }
 
 /** Clears only the failed-login lock. The account's administrative block flag is untouched. */
-export function unlockUserLogin(
+export async function unlockUserLogin(
   db: AppDb,
   id: string,
   actor: { adminId: string; requestId: string },
   audit: AuditContext,
-): AdminUserDto {
+): Promise<AdminUserDto> {
   const now = clock.now();
-  const result = db.transaction(
-    (tx) => {
-      const account = findLiveAccount(tx, id);
-      clearAccount(tx, account.loginNormalized, now);
-      audit.record(tx, {
-        action: 'USER_UNLOCKED',
-        outcome: 'SUCCESS',
-        details: {},
-        subject: { subjectLogin: account.loginNormalized },
-      });
-      return getUser(tx, id);
-    },
-    { behavior: 'immediate' },
-  );
-  recordSecurityEvent(db, {
+  const result = await db.transaction(async (tx) => {
+    const account = await findLiveAccount(tx, id);
+    await clearAccount(tx, account.loginNormalized, now);
+    await audit.record(tx, {
+      action: 'USER_UNLOCKED',
+      outcome: 'SUCCESS',
+      details: {},
+      subject: { subjectLogin: account.loginNormalized },
+    });
+    return await getUser(tx, id);
+  });
+  await recordSecurityEvent(db, {
     type: 'ACCOUNT_UNLOCKED_BY_ADMIN',
     requestId: actor.requestId,
     userId: id,
@@ -183,59 +179,61 @@ export function unlockUserLogin(
  * so tickets, history and sessions keep a valid owner. Deleting twice is not an error and keeps
  * the time of the first deletion. The protected account cannot be deleted.
  */
-export function softDeleteUser(db: AppDb, id: string, audit: AuditContext = systemAudit()): void {
-  withProtectedAccountAudit(db, audit, 'USER_DELETED', () =>
-    db.transaction(
-      (tx) => {
-        const account = findAccount(tx, id);
+export async function softDeleteUser(
+  db: AppDb,
+  id: string,
+  audit: AuditContext = systemAudit(),
+): Promise<void> {
+  await withProtectedAccountAudit(
+    db,
+    audit,
+    'USER_DELETED',
+    async () =>
+      await db.transaction(async (tx) => {
+        const account = await findAccount(tx, id);
         assertNotProtectedAccount(account);
 
         if (!account.deletedAt) {
-          tx.update(users).set({ deletedAt: clock.now() }).where(eq(users.id, id)).run();
+          await tx.update(users).set({ deletedAt: clock.now() }).where(eq(users.id, id));
         }
-        revokeAllForUser(tx, id);
-        audit.record(tx, {
+        await revokeAllForUser(tx, id);
+        await audit.record(tx, {
           action: 'USER_DELETED',
           outcome: 'SUCCESS',
           details: {},
           subject: { subjectLogin: account.loginNormalized },
         });
-      },
-      { behavior: 'immediate' },
-    ),
+      }),
   );
 }
 
 /** Administrator recovery after an out-of-band identity check. Revokes every active session. */
-export function resetTotpForUser(
+export async function resetTotpForUser(
   db: AppDb,
   userId: string,
   audit: AuditContext = systemAudit(),
-): void {
-  db.transaction(
-    (tx) => {
-      const account = tx.select(ACCOUNT).from(users).where(eq(users.id, userId)).get();
-      if (!account || account.deletedAt || account.isBlocked) throw new UnauthorizedError();
+): Promise<void> {
+  await db.transaction(async (tx) => {
+    const account = (await tx.select(ACCOUNT).from(users).where(eq(users.id, userId)))[0];
+    if (!account || account.deletedAt || account.isBlocked) throw new UnauthorizedError();
 
-      tx.update(users)
-        .set({
-          totpSecretEncrypted: null,
-          totpEnabledAt: null,
-          totpLastUsedStep: null,
-          updatedAt: clock.now(),
-        })
-        .where(eq(users.id, userId))
-        .run();
-      revokeAllForUser(tx, userId);
-      audit.record(tx, {
-        action: 'USER_TOTP_RESET',
-        outcome: 'SUCCESS',
-        details: {},
-        subject: { subjectLogin: account.loginNormalized },
-      });
-    },
-    { behavior: 'immediate' },
-  );
+    await tx
+      .update(users)
+      .set({
+        totpSecretEncrypted: null,
+        totpEnabledAt: null,
+        totpLastUsedStep: null,
+        updatedAt: clock.now(),
+      })
+      .where(eq(users.id, userId));
+    await revokeAllForUser(tx, userId);
+    await audit.record(tx, {
+      action: 'USER_TOTP_RESET',
+      outcome: 'SUCCESS',
+      details: {},
+      subject: { subjectLogin: account.loginNormalized },
+    });
+  });
 }
 
 /** The new credential, to show to the administrator once; only its hash is stored. */
@@ -265,9 +263,9 @@ export async function resetPassword(
 ): Promise<PasswordReset> {
   const credential = await issueTemporaryCredential(clock);
 
-  const reset = db.transaction(
-    (tx) => {
-      const account = tx
+  const reset = await db.transaction(async (tx) => {
+    const account = (
+      await tx
         .select({
           loginNormalized: users.loginNormalized,
           passwordHash: users.passwordHash,
@@ -275,33 +273,31 @@ export async function resetPassword(
         })
         .from(users)
         .where(and(eq(users.id, id), isNull(users.deletedAt)))
-        .get();
-      if (!account) {
-        audit.record(
-          tx,
-          {
-            action: 'PASSWORD_RESET_BY_ADMIN',
-            outcome: 'FAILURE',
-            details: { reason: 'ACCOUNT_NOT_FOUND' },
-          },
-          'refusal',
-        );
-        return false;
-      }
+    )[0];
+    if (!account) {
+      await audit.record(
+        tx,
+        {
+          action: 'PASSWORD_RESET_BY_ADMIN',
+          outcome: 'FAILURE',
+          details: { reason: 'ACCOUNT_NOT_FOUND' },
+        },
+        'refusal',
+      );
+      return false;
+    }
 
-      if (!account.mustChangePassword) rememberPasswordHash(tx, id, account.passwordHash);
-      applyTemporaryCredential(tx, id, credential);
-      revokeAllForUser(tx, id);
-      audit.record(tx, {
-        action: 'PASSWORD_RESET_BY_ADMIN',
-        outcome: 'SUCCESS',
-        details: {},
-        subject: { subjectLogin: account.loginNormalized },
-      });
-      return true;
-    },
-    { behavior: 'immediate' },
-  );
+    if (!account.mustChangePassword) await rememberPasswordHash(tx, id, account.passwordHash);
+    await applyTemporaryCredential(tx, id, credential);
+    await revokeAllForUser(tx, id);
+    await audit.record(tx, {
+      action: 'PASSWORD_RESET_BY_ADMIN',
+      outcome: 'SUCCESS',
+      details: {},
+      subject: { subjectLogin: account.loginNormalized },
+    });
+    return true;
+  });
   if (!reset) throw new NotFoundError();
 
   return { value: credential.plaintext, expiresAt: credential.expiresAt };

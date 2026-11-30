@@ -10,5 +10,5 @@ export const dynamic = 'force-dynamic';
 export const GET = defineRoute({
   name: 'admin.ip_blocks.list',
   auth: { stages: ['FULLY_AUTHENTICATED'], permission: PERMISSIONS.IP_BLOCKS_READ },
-  handler: () => noStoreJson({ items: getIpBlocks(db) }),
+  handler: async () => noStoreJson({ items: await getIpBlocks(db) }),
 });

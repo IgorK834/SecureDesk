@@ -53,11 +53,11 @@ const DAY_MS = 24 * 60 * 60 * 1000;
  * The stage of a session for a user whose password is correct and whose temporary password (if
  * any) is still valid.
  */
-function authStageFor(user: UserRow, db: AppDb, now: Date): AuthStage {
+async function authStageFor(user: UserRow, db: AppDb, now: Date): Promise<AuthStage> {
   if (user.mustChangePassword) return 'INITIAL_PASSWORD_CHANGE';
 
   // A missing settings row means the defaults: password expiry disabled.
-  const { passwordMaxAgeDays: maxAgeDays } = readSecuritySettings(db);
+  const { passwordMaxAgeDays: maxAgeDays } = await readSecuritySettings(db);
   if (maxAgeDays === null) return user.totpEnabledAt ? 'TOTP_CHALLENGE' : 'FULLY_AUTHENTICATED';
 
   // No recorded change date while expiry is on cannot be proven fresh, so it counts as expired.
@@ -68,11 +68,11 @@ function authStageFor(user: UserRow, db: AppDb, now: Date): AuthStage {
   return user.totpEnabledAt ? 'TOTP_CHALLENGE' : 'FULLY_AUTHENTICATED';
 }
 
-function recordLoginFailure(
+async function recordLoginFailure(
   { db, audit }: LoginContext,
   reason: Extract<LoginGuardResult, { status: 'refused' }>['reason'] | 'BAD_CREDENTIALS',
   subject: AuditSubject,
-): void {
+): Promise<void> {
   const entry = {
     action: 'AUTH_LOGIN_FAILURE',
     outcome: 'FAILURE',
@@ -80,17 +80,17 @@ function recordLoginFailure(
     subject,
   } as const;
   if (reason !== 'IP_BLOCKED') {
-    audit.record(db, entry, 'refusal');
+    await audit.record(db, entry, 'refusal');
     return;
   }
 
   // Serialize the lookup and append across connections. Use the full address in the audit row.
   try {
-    db.transaction(
-      (tx) => {
-        const now = clock.now().getTime();
-        const bucket = now - (now % AGGREGATION_BUCKET_MS);
-        const existing = tx
+    await db.transaction(async (tx) => {
+      const now = clock.now().getTime();
+      const bucket = now - (now % AGGREGATION_BUCKET_MS);
+      const existing = (
+        await tx
           .select({ seq: auditLog.seq })
           .from(auditLog)
           .where(
@@ -103,11 +103,9 @@ function recordLoginFailure(
             ),
           )
           .limit(1)
-          .get();
-        if (!existing) audit.record(tx, entry, 'refusal');
-      },
-      { behavior: 'immediate' },
-    );
+      )[0];
+      if (!existing) await audit.record(tx, entry, 'refusal');
+    });
   } catch {
     logEvent('audit.append.failure', audit.requestId);
   }
@@ -122,7 +120,7 @@ function recordLoginFailure(
  */
 export async function authenticate(input: LoginInput, ctx: LoginContext): Promise<LoginResult> {
   const normalizedLogin = normalizeLogin(input.login);
-  const settings = readSecuritySettings(ctx.db);
+  const settings = await readSecuritySettings(ctx.db);
   const guard = await runLoginGuard(
     {
       ip: ctx.ip,
@@ -142,19 +140,20 @@ export async function authenticate(input: LoginInput, ctx: LoginContext): Promis
     },
   );
   if (guard.status === 'refused') {
-    const account = ctx.db
-      .select({ id: users.id })
-      .from(users)
-      .where(and(eq(users.loginNormalized, normalizedLogin), isNull(users.deletedAt)))
-      .get();
-    recordLoginFailure(ctx, guard.reason, subjectFor(normalizedLogin, Boolean(account)));
+    const account = (
+      await ctx.db
+        .select({ id: users.id })
+        .from(users)
+        .where(and(eq(users.loginNormalized, normalizedLogin), isNull(users.deletedAt)))
+    )[0];
+    await recordLoginFailure(ctx, guard.reason, subjectFor(normalizedLogin, Boolean(account)));
     throw guard.error;
   }
 
-  const resolveFailure = (accountExists: boolean) => {
+  const resolveFailure = async (accountExists: boolean) => {
     const now = clock.now();
     const subject = subjectFor(normalizedLogin, accountExists);
-    const resolved = resolveAttempt(ctx.db, guard.attemptId, 'FAILED', {
+    const resolved = await resolveAttempt(ctx.db, guard.attemptId, 'FAILED', {
       now,
       maxAttempts: settings.maxFailedLoginAttempts,
       requestId: ctx.audit.requestId,
@@ -162,7 +161,7 @@ export async function authenticate(input: LoginInput, ctx: LoginContext): Promis
       sprayingDistinctLoginThreshold: settings.sprayingDistinctLoginThreshold,
       audit: { ip: ctx.audit.ip, subject },
     });
-    recordLoginFailure(ctx, 'BAD_CREDENTIALS', subject);
+    await recordLoginFailure(ctx, 'BAD_CREDENTIALS', subject);
     if (resolved.lockedUntil) {
       const retryAfterSeconds = Math.max(
         0,
@@ -174,11 +173,12 @@ export async function authenticate(input: LoginInput, ctx: LoginContext): Promis
   };
 
   // Soft-deleted accounts are not found at all, so they take the unknown-login path.
-  const user = ctx.db
-    .select()
-    .from(users)
-    .where(and(eq(users.loginNormalized, normalizedLogin), isNull(users.deletedAt)))
-    .get();
+  const user = (
+    await ctx.db
+      .select()
+      .from(users)
+      .where(and(eq(users.loginNormalized, normalizedLogin), isNull(users.deletedAt)))
+  )[0];
 
   // Asked for on every attempt, known login or not: the first call in a process has to compute the
   // hash, and if only unknown logins paid for that, the first attempt would show which logins exist.
@@ -188,35 +188,32 @@ export async function authenticate(input: LoginInput, ctx: LoginContext): Promis
     input.password,
   );
   if (!user || !passwordMatches || user.isBlocked) {
-    return resolveFailure(Boolean(user));
+    return await resolveFailure(Boolean(user));
   }
 
   const now = clock.now();
   // A NULL expiry means "no deadline" (the seeded ADMIN's bootstrap password).
   const expiry = user.temporaryPasswordExpiresAt;
   if (user.mustChangePassword && expiry !== null && isTemporaryPasswordExpired(expiry, now)) {
-    return resolveFailure(true);
+    return await resolveFailure(true);
   }
 
-  const authStage = authStageFor(user, ctx.db, now);
+  const authStage = await authStageFor(user, ctx.db, now);
   const signedInAudit = requestAudit(ctx.audit.requestId, ctx.audit.ip, user);
   // A token the request already carried is revoked as the new session is created, in one
   // transaction, so a token planted before login (session fixation) never gains the user's rights.
-  const created = ctx.db.transaction(
-    (tx) => {
-      markCredentialAttempt(tx, guard.attemptId, 'SUCCESS', now);
-      if (ctx.presentedSessionToken) revokeSessionByToken(tx, ctx.presentedSessionToken);
-      const session = createSession(tx, user.id, authStage);
-      signedInAudit.record(tx, {
-        action: 'AUTH_LOGIN_SUCCESS',
-        outcome: 'SUCCESS',
-        details: {},
-        subject: { subjectLogin: normalizedLogin },
-      });
-      return session;
-    },
-    { behavior: 'immediate' },
-  );
+  const created = await ctx.db.transaction(async (tx) => {
+    await markCredentialAttempt(tx, guard.attemptId, 'SUCCESS', now);
+    if (ctx.presentedSessionToken) await revokeSessionByToken(tx, ctx.presentedSessionToken);
+    const session = await createSession(tx, user.id, authStage);
+    await signedInAudit.record(tx, {
+      action: 'AUTH_LOGIN_SUCCESS',
+      outcome: 'SUCCESS',
+      details: {},
+      subject: { subjectLogin: normalizedLogin },
+    });
+    return session;
+  });
 
   return {
     outcome: 'authenticated',

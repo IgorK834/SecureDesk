@@ -13,24 +13,23 @@ vi.mock('../../apps/backend/src/server/security/captcha', async (importOriginal)
 
 const PASSWORD = 'integration-generated-password-731';
 let passwordHash: string;
-let app: ReturnType<typeof createTestApp>;
+let app: Awaited<ReturnType<typeof createTestApp>>;
 
 beforeAll(async () => {
   passwordHash = await hashPassword(PASSWORD);
 });
 
-beforeEach(() => {
-  app = createTestApp();
+beforeEach(async () => {
+  app = await createTestApp();
 });
 
-afterEach(() => {
-  app.cleanup();
-  expect(app.exists()).toBe(false);
+afterEach(async () => {
+  await app.cleanup();
 });
 
-describe('file-backed API application in the integration project', () => {
+describe('PostgreSQL API application in the integration project', () => {
   it('SEC-30: keeps an unexpired session valid after reopening the database', async () => {
-    const userId = insertUser(app.db, {
+    const userId = await insertUser(app.db, {
       login: 'restart-user',
       passwordHash,
       firstName: 'Restart',
@@ -41,9 +40,8 @@ describe('file-backed API application in the integration project', () => {
       json: { login: 'restart-user', password: PASSWORD },
     });
     expect(login.status).toBe(200);
-    expect(app.exists()).toBe(true);
 
-    app.restart();
+    await app.restart();
 
     const me = await app.client.get(meRoute, '/api/auth/me');
     expect(me.status).toBe(200);

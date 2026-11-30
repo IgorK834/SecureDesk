@@ -1,14 +1,16 @@
-import { execFileSync } from 'node:child_process';
+import { withE2eDatabase } from './database';
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
-import { E2E_DATABASE_PATH, EVIDENCE_DIR } from './helpers';
+import { EVIDENCE_DIR } from './helpers';
 
 test('the isolated database stores Argon2id hashes, never plaintext passwords', async ({
   page,
 }) => {
-  const output = execFileSync('bash', ['scripts/show-hashes.sh', E2E_DATABASE_PATH], {
-    cwd: path.resolve('.'),
-    encoding: 'utf8',
+  const output = await withE2eDatabase(async (client) => {
+    const { rows } = await client.query<{ login: string; hash: string }>(
+      "SELECT login, left(password_hash, 15) || '...' AS hash FROM users ORDER BY login",
+    );
+    return rows.map(({ login, hash }) => `${login.padEnd(12)} ${hash}`).join('\n');
   });
 
   expect(output).toContain('$argon2id$v=19$');

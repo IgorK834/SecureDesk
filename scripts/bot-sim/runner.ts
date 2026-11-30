@@ -9,9 +9,9 @@ export async function runScenarios(
 ): Promise<ScenarioResult[]> {
   const results: ScenarioResult[] = [];
   for (const definition of definitions) {
-    store.reset();
+    await store.reset();
     const evidence = await definition.execute();
-    const events = store.eventTypes();
+    const events = await store.eventTypes();
     results.push({
       id: definition.id,
       name: definition.name,

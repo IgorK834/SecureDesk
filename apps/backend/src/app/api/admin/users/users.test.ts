@@ -1,4 +1,4 @@
-import { eq, sql } from 'drizzle-orm';
+import { eq } from 'drizzle-orm';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type ApiClient, createApiClient } from '../../../../../../../tests/helpers/api-client';
 import { FakeClock } from '../../../../../../../tests/helpers/fake-clock';
@@ -58,10 +58,10 @@ setUpSharedTestDb();
 const fakeClock = new FakeClock(T0);
 let ids: Record<string, string>;
 
-beforeEach(() => {
+beforeEach(async () => {
   fakeClock.set(T0);
   fakeClock.install();
-  ids = seedWorld(db);
+  ids = await seedWorld(db);
   vi.spyOn(console, 'info').mockImplementation(() => undefined);
   vi.mocked(verifyCaptchaOrThrow).mockResolvedValue();
 });
@@ -97,10 +97,13 @@ const DTO_KEYS = [
 /** A session token per client, so a test can prove a response does not echo it. */
 const tokens = new WeakMap<ApiClient, string>();
 
-const asUser = (login?: string, stage: AuthStage = 'FULLY_AUTHENTICATED'): ApiClient => {
+const asUser = async (
+  login?: string,
+  stage: AuthStage = 'FULLY_AUTHENTICATED',
+): Promise<ApiClient> => {
   const client = createApiClient();
   if (login) {
-    const session = signInAs(db, ids[login] as string, stage);
+    const session = await signInAs(db, ids[login] as string, stage);
     tokens.set(client, session.token);
     client.signIn(session);
   }
@@ -126,13 +129,13 @@ const apiLogin = (login: string, password: string) =>
 
 const body = async (response: Response) => JSON.parse(await response.text());
 const logins = (result: { items: { login: string }[] }) => result.items.map((u) => u.login);
-const userRow = (id: string) => db.select().from(users).where(eq(users.id, id)).get();
-const sessionRows = (userId: string) =>
-  db.select().from(sessions).where(eq(sessions.userId, userId)).all();
+const userRow = async (id: string) => (await db.select().from(users).where(eq(users.id, id)))[0];
+const sessionRows = async (userId: string) =>
+  await db.select().from(sessions).where(eq(sessions.userId, userId));
 
 describe('GET /api/admin/users: who may call it', () => {
   it('lets the Administrator list every account, with the documented envelope', async () => {
-    const response = await apiList(asUser('ADMIN'));
+    const response = await apiList(await asUser('ADMIN'));
     const result = await body(response);
 
     expect(response.status).toBe(200);
@@ -152,7 +155,7 @@ describe('GET /api/admin/users: who may call it', () => {
   it.each(['manager1', 'manager2', 'employee1', 'employee2', 'guest1', 'guest2'])(
     '%s receives 403 and learns nothing about the accounts',
     async (login) => {
-      const response = await apiList(asUser(login));
+      const response = await apiList(await asUser(login));
 
       expect(response.status).toBe(403);
       expect(await response.text()).toBe(FORBIDDEN);
@@ -160,7 +163,7 @@ describe('GET /api/admin/users: who may call it', () => {
   );
 
   it('answers an anonymous caller with 401', async () => {
-    const response = await apiList(asUser());
+    const response = await apiList(await asUser());
 
     expect(response.status).toBe(401);
     expect(await response.text()).toBe(NOT_SIGNED_IN);
@@ -169,7 +172,7 @@ describe('GET /api/admin/users: who may call it', () => {
   it.each<AuthStage>(['INITIAL_PASSWORD_CHANGE', 'PASSWORD_EXPIRED'])(
     'refuses even the Administrator while the session is in the %s stage',
     async (stage) => {
-      const response = await apiList(asUser('ADMIN', stage));
+      const response = await apiList(await asUser('ADMIN', stage));
 
       expect(response.status).toBe(403);
       expect(await response.text()).toContain(PASSWORD_CHANGE);
@@ -179,7 +182,7 @@ describe('GET /api/admin/users: who may call it', () => {
 
 describe('GET /api/admin/users/[id]: who may call it', () => {
   it('lets the Administrator read an account', async () => {
-    const response = await apiGet(asUser('ADMIN'), ids.employee1 as string);
+    const response = await apiGet(await asUser('ADMIN'), ids.employee1 as string);
     const result = await body(response);
 
     expect(response.status).toBe(200);
@@ -194,14 +197,14 @@ describe('GET /api/admin/users/[id]: who may call it', () => {
   });
 
   it.each(['manager1', 'employee1', 'guest1'])('%s receives 403', async (login) => {
-    const response = await apiGet(asUser(login), ids.employee2 as string);
+    const response = await apiGet(await asUser(login), ids.employee2 as string);
 
     expect(response.status).toBe(403);
     expect(await response.text()).toBe(FORBIDDEN);
   });
 
   it('answers an anonymous caller with 401', async () => {
-    const response = await apiGet(asUser(), ids.employee1 as string);
+    const response = await apiGet(await asUser(), ids.employee1 as string);
 
     expect(response.status).toBe(401);
     expect(await response.text()).toBe(NOT_SIGNED_IN);
@@ -209,7 +212,7 @@ describe('GET /api/admin/users/[id]: who may call it', () => {
 
   it('refuses a session that must still change its password', async () => {
     const response = await apiGet(
-      asUser('ADMIN', 'INITIAL_PASSWORD_CHANGE'),
+      await asUser('ADMIN', 'INITIAL_PASSWORD_CHANGE'),
       ids.employee1 as string,
     );
 
@@ -218,7 +221,7 @@ describe('GET /api/admin/users/[id]: who may call it', () => {
   });
 
   it('answers an unknown id with 404, and a malformed one with 400 before any lookup', async () => {
-    const admin = asUser('ADMIN');
+    const admin = await asUser('ADMIN');
 
     const unknown = await apiGet(admin, NO_SUCH_USER);
     const malformed = await apiGet(admin, "1'; DROP TABLE users; --");
@@ -267,13 +270,13 @@ describe('what the responses contain', () => {
     expect(text).not.toContain(hashSessionToken(token));
   };
 
-  beforeEach(() => {
-    db.update(users).set({ passwordHash: HASH }).run();
+  beforeEach(async () => {
+    await db.update(users).set({ passwordHash: HASH });
   });
 
   it('list: no hash, no token, only the allowlisted fields on every item', async () => {
-    const admin = asUser('ADMIN');
-    asUser('employee1'); // other live sessions exist too
+    const admin = await asUser('ADMIN');
+    await asUser('employee1'); // other live sessions exist too
     const response = await apiList(admin);
     const text = await response.text();
 
@@ -284,7 +287,7 @@ describe('what the responses contain', () => {
   });
 
   it('detail: no hash, no token, only the allowlisted fields', async () => {
-    const admin = asUser('ADMIN');
+    const admin = await asUser('ADMIN');
     const response = await apiGet(admin, ids.guest1 as string);
     const text = await response.text();
 
@@ -296,15 +299,15 @@ describe('what the responses contain', () => {
     const issued = new Date('2030-01-01T00:00:00.000Z');
     const expires = new Date(issued.getTime() + 12 * 60 * 60 * 1000);
     const changed = new Date('2029-12-24T10:00:00.000Z');
-    db.update(users)
+    await db
+      .update(users)
       .set({ mustChangePassword: true, temporaryPasswordExpiresAt: expires })
-      .where(eq(users.id, ids.guest1 as string))
-      .run();
-    db.update(users)
+      .where(eq(users.id, ids.guest1 as string));
+    await db
+      .update(users)
       .set({ passwordChangedAt: changed })
-      .where(eq(users.id, ids.guest2 as string))
-      .run();
-    const admin = asUser('ADMIN');
+      .where(eq(users.id, ids.guest2 as string));
+    const admin = await asUser('ADMIN');
 
     const pending = await body(await apiGet(admin, ids.guest1 as string));
     const active = await body(await apiGet(admin, ids.guest2 as string));
@@ -324,44 +327,45 @@ describe('what the responses contain', () => {
 
 describe('GET /api/admin/users: query', () => {
   // Accounts whose names contain the characters LIKE treats specially, next to look-alikes.
-  beforeEach(() => {
-    insertUser(db, { login: 'pct-lit', firstName: '100%', lastName: 'Sale' });
-    insertUser(db, { login: 'pct-lure', firstName: '100x', lastName: 'Sale' });
-    insertUser(db, { login: 'us_lit', firstName: 'Una', lastName: 'Nine' });
-    insertUser(db, { login: 'usxlit', firstName: 'Una', lastName: 'Nine' });
+  beforeEach(async () => {
+    await insertUser(db, { login: 'pct-lit', firstName: '100%', lastName: 'Sale' });
+    await insertUser(db, { login: 'pct-lure', firstName: '100x', lastName: 'Sale' });
+    await insertUser(db, { login: 'us_lit', firstName: 'Una', lastName: 'Nine' });
+    await insertUser(db, { login: 'usxlit', firstName: 'Una', lastName: 'Nine' });
   });
 
   it('q=% matches only the literal percent sign (the request carries %25)', async () => {
-    const result = await body(await apiList(asUser('ADMIN'), '?q=%25'));
+    const result = await body(await apiList(await asUser('ADMIN'), '?q=%25'));
 
     expect(logins(result)).toStrictEqual(['pct-lit']);
     expect(result.total).toBe(1);
   });
 
   it('q=_ matches only the literal underscore', async () => {
-    const result = await body(await apiList(asUser('ADMIN'), '?q=_'));
+    const result = await body(await apiList(await asUser('ADMIN'), '?q=_'));
 
     expect(logins(result)).toStrictEqual(['us_lit']);
   });
 
   it('q=\\ matches only a literal backslash, and finds none here', async () => {
-    const result = await body(await apiList(asUser('ADMIN'), '?q=%5C'));
+    const result = await body(await apiList(await asUser('ADMIN'), '?q=%5C'));
 
     expect(result).toMatchObject({ items: [], total: 0 });
   });
 
   it('searches the login, first name and last name', async () => {
-    const admin = asUser('ADMIN');
+    const admin = await asUser('ADMIN');
 
     expect(logins(await body(await apiList(admin, '?q=manager')))).toStrictEqual([
       'manager1',
       'manager2',
     ]);
-    const someone = db
-      .select()
-      .from(users)
-      .where(eq(users.id, ids.employee1 as string))
-      .get();
+    const someone = (
+      await db
+        .select()
+        .from(users)
+        .where(eq(users.id, ids.employee1 as string))
+    )[0];
     expect(logins(await body(await apiList(admin, `?q=${someone?.firstName}`)))).toContain(
       'employee1',
     );
@@ -371,13 +375,13 @@ describe('GET /api/admin/users: query', () => {
   });
 
   it('filters by role', async () => {
-    const result = await body(await apiList(asUser('ADMIN'), '?role=GUEST'));
+    const result = await body(await apiList(await asUser('ADMIN'), '?role=GUEST'));
 
     expect(logins(result)).toStrictEqual(['guest1', 'guest2']);
   });
 
   it('pages: page and pageSize select a slice, total stays the size of the whole match', async () => {
-    const admin = asUser('ADMIN');
+    const admin = await asUser('ADMIN');
     const first = await body(await apiList(admin, '?pageSize=3&page=1'));
     const third = await body(await apiList(admin, '?pageSize=3&page=3'));
 
@@ -389,7 +393,7 @@ describe('GET /api/admin/users: query', () => {
   });
 
   it('accepts the largest page size, and refuses one larger instead of returning everything', async () => {
-    const admin = asUser('ADMIN');
+    const admin = await asUser('ADMIN');
 
     const largest = await apiList(admin, '?pageSize=100');
     const tooLarge = await apiList(admin, '?pageSize=1000');
@@ -410,25 +414,25 @@ describe('GET /api/admin/users: query', () => {
     ['a non-numeric page', '?page=abc'],
     ['search text beyond any possible match', `?q=${'a'.repeat(65)}`],
   ])('refuses %s with 400', async (_name, query) => {
-    const response = await apiList(asUser('ADMIN'), query);
+    const response = await apiList(await asUser('ADMIN'), query);
 
     expect(response.status).toBe(400);
   });
 
   it('returns each status as its own subset', async () => {
-    db.update(users)
+    await db
+      .update(users)
       .set({ isBlocked: true })
-      .where(eq(users.id, ids.guest1 as string))
-      .run();
-    db.update(users)
+      .where(eq(users.id, ids.guest1 as string));
+    await db
+      .update(users)
       .set({ isBlocked: true, mustChangePassword: true })
-      .where(eq(users.id, ids.guest2 as string))
-      .run();
-    db.update(users)
+      .where(eq(users.id, ids.guest2 as string));
+    await db
+      .update(users)
       .set({ mustChangePassword: true })
-      .where(eq(users.id, ids.manager1 as string))
-      .run();
-    const admin = asUser('ADMIN');
+      .where(eq(users.id, ids.manager1 as string));
+    const admin = await asUser('ADMIN');
     const status = async (value: string) =>
       logins(await body(await apiList(admin, `?status=${value}&pageSize=100`)));
 
@@ -448,29 +452,29 @@ describe('GET /api/admin/users: query', () => {
 });
 
 describe('soft-deleted accounts', () => {
-  beforeEach(() => {
-    db.update(users)
+  beforeEach(async () => {
+    await db
+      .update(users)
       .set({ deletedAt: T0 })
-      .where(eq(users.id, ids.employee2 as string))
-      .run();
+      .where(eq(users.id, ids.employee2 as string));
   });
 
   it('are absent from the list and from its total', async () => {
-    const result = await body(await apiList(asUser('ADMIN')));
+    const result = await body(await apiList(await asUser('ADMIN')));
 
     expect(logins(result)).not.toContain('employee2');
     expect(result.total).toBe(6);
   });
 
   it('are absent from a search that names them exactly', async () => {
-    const result = await body(await apiList(asUser('ADMIN'), '?q=employee2'));
+    const result = await body(await apiList(await asUser('ADMIN'), '?q=employee2'));
 
     expect(result).toMatchObject({ items: [], total: 0 });
   });
 
   it('answer the detail endpoint like an account that never existed', async () => {
-    const deleted = await apiGet(asUser('ADMIN'), ids.employee2 as string);
-    const unknown = await apiGet(asUser('ADMIN'), NO_SUCH_USER);
+    const deleted = await apiGet(await asUser('ADMIN'), ids.employee2 as string);
+    const unknown = await apiGet(await asUser('ADMIN'), NO_SUCH_USER);
 
     expect(deleted.status).toBe(404);
     expect(await deleted.text()).toBe(await unknown.text());
@@ -480,7 +484,7 @@ describe('soft-deleted accounts', () => {
 // Keeps the role ids in step with the codes the API speaks.
 describe('role codes', () => {
   it('are the upper-case role ids', async () => {
-    const result = await body(await apiList(asUser('ADMIN')));
+    const result = await body(await apiList(await asUser('ADMIN')));
     const roles = new Set(result.items.map((u: { role: string }) => u.role));
 
     expect([...roles].sort()).toStrictEqual(
@@ -499,14 +503,14 @@ const NEW_USER = { login: 'newbie', firstName: 'Nowy', lastName: 'Użytkownik', 
 const TWELVE_HOURS_MS = 12 * 60 * 60 * 1000;
 const PROTECTED = 'PROTECTED_ACCOUNT';
 
-const userCount = () => db.select().from(users).all().length;
+const userCount = async () => (await db.select().from(users)).length;
 
 describe('audit policy on administrator routes', () => {
   it('SEC-73 returns generic AUDIT_UNAVAILABLE and rolls back account creation', async () => {
-    const original = db.select().from(users).all();
-    rejectAuditInserts(db);
+    const original = await db.select().from(users);
+    await rejectAuditInserts(db);
 
-    const response = await apiCreate(asUser('ADMIN'), NEW_USER);
+    const response = await apiCreate(await asUser('ADMIN'), NEW_USER);
 
     expect(response.status).toBe(500);
     expect(await response.json()).toEqual({
@@ -515,21 +519,23 @@ describe('audit policy on administrator routes', () => {
         message: 'Nie można zapisać zdarzenia w dzienniku. Operacja została przerwana',
       },
     });
-    expect(db.select().from(users).all()).toEqual(original);
-    expect(db.select().from(auditLog).all()).toEqual([]);
+    expect(await db.select().from(users)).toEqual(original);
+    expect(await db.select().from(auditLog)).toEqual([]);
   });
 
   it('records the authenticated actor, raw IPv6 address and request id', async () => {
     vi.stubEnv('TRUST_PROXY', 'true');
     vi.stubEnv('TRUSTED_PROXY_HOPS', '1');
-    const response = await asUser('ADMIN').post(usersRoute, '/api/admin/users', {
+    const response = await (
+      await asUser('ADMIN')
+    ).post(usersRoute, '/api/admin/users', {
       json: NEW_USER,
       headers: { 'x-forwarded-for': '198.51.100.23, 2001:db8::1234' },
     });
     const { user } = await body(response);
 
     expect(response.status).toBe(201);
-    expect(db.select().from(auditLog).all()).toMatchObject([
+    expect(await db.select().from(auditLog)).toMatchObject([
       {
         action: 'USER_CREATED',
         actorUserId: ids.ADMIN,
@@ -544,10 +550,10 @@ describe('audit policy on administrator routes', () => {
   });
 
   it('records a permission denial with the authenticated identity', async () => {
-    const response = await apiList(asUser('guest1'));
+    const response = await apiList(await asUser('guest1'));
 
     expect(response.status).toBe(403);
-    const entry = db.select().from(auditLog).get();
+    const entry = (await db.select().from(auditLog))[0];
     expect(entry).toMatchObject({
       action: 'ACCESS_DENIED',
       outcome: 'FAILURE',
@@ -565,13 +571,13 @@ describe('audit policy on administrator routes', () => {
   });
 
   it('returns the original 403 and logs only request metadata if denial recording fails', async () => {
-    rejectAuditInserts(db);
+    await rejectAuditInserts(db);
 
-    const response = await apiList(asUser('guest1'));
+    const response = await apiList(await asUser('guest1'));
 
     expect(response.status).toBe(403);
     expect(await response.text()).toBe(FORBIDDEN);
-    expect(db.select().from(auditLog).all()).toEqual([]);
+    expect(await db.select().from(auditLog)).toEqual([]);
     const entries = vi.mocked(console.info).mock.calls.map(([line]) => JSON.parse(line));
     expect(entries).toEqual([
       { event: 'audit.append.failure', requestId: expect.any(String) },
@@ -583,7 +589,7 @@ const errorCode = async (response: Response) => (await body(response)).error.cod
 
 describe('POST /api/admin/users: what is created', () => {
   it('answers 201 no-store with the account and the one-time password, and nothing else', async () => {
-    const response = await apiCreate(asUser('ADMIN'), NEW_USER);
+    const response = await apiCreate(await asUser('ADMIN'), NEW_USER);
     const created = await body(response);
 
     expect(response.status).toBe(201);
@@ -603,7 +609,9 @@ describe('POST /api/admin/users: what is created', () => {
   });
 
   it('issues a 16-character password with letters, digits and specials, valid for 12 hours', async () => {
-    const { user, temporaryPassword } = await body(await apiCreate(asUser('ADMIN'), NEW_USER));
+    const { user, temporaryPassword } = await body(
+      await apiCreate(await asUser('ADMIN'), NEW_USER),
+    );
 
     expect(temporaryPassword.value).toHaveLength(TEMP_PASSWORD_LENGTH);
     expect(temporaryPassword.value).toMatch(/[A-Za-z]/);
@@ -616,15 +624,17 @@ describe('POST /api/admin/users: what is created', () => {
   });
 
   it.each(['MANAGER', 'EMPLOYEE', 'GUEST'])('creates a %s with that role', async (role) => {
-    const { user } = await body(await apiCreate(asUser('ADMIN'), { ...NEW_USER, role }));
+    const { user } = await body(await apiCreate(await asUser('ADMIN'), { ...NEW_USER, role }));
 
     expect(user.role).toBe(role);
-    expect(userRow(user.id)?.roleId).toBe(role.toLowerCase());
+    expect((await userRow(user.id))?.roleId).toBe(role.toLowerCase());
   });
 
   it('stores only an Argon2id hash of that password, never the password', async () => {
-    const { user, temporaryPassword } = await body(await apiCreate(asUser('ADMIN'), NEW_USER));
-    const row = userRow(user.id);
+    const { user, temporaryPassword } = await body(
+      await apiCreate(await asUser('ADMIN'), NEW_USER),
+    );
+    const row = await userRow(user.id);
 
     expect(row).toMatchObject({
       login: 'newbie',
@@ -639,10 +649,10 @@ describe('POST /api/admin/users: what is created', () => {
     expect(await verifyPassword(row?.passwordHash as string, temporaryPassword.value)).toBe(true);
     // The plaintext is in no column of any table.
     for (const dump of [
-      db.select().from(users).all(),
-      db.select().from(sessions).all(),
-      db.select().from(passwordHistory).all(),
-      db.select().from(tickets).all(),
+      await db.select().from(users),
+      await db.select().from(sessions),
+      await db.select().from(passwordHistory),
+      await db.select().from(tickets),
     ]) {
       const serialized = JSON.stringify(dump);
       expect(serialized).not.toContain(temporaryPassword.value);
@@ -650,7 +660,7 @@ describe('POST /api/admin/users: what is created', () => {
   });
 
   it('never shows the password again: not in the detail, not in the list', async () => {
-    const admin = asUser('ADMIN');
+    const admin = await asUser('ADMIN');
     const { user, temporaryPassword } = await body(await apiCreate(admin, NEW_USER));
 
     const detail = await (await apiGet(admin, user.id)).text();
@@ -666,7 +676,7 @@ describe('POST /api/admin/users: what is created', () => {
     const output = captureOutput();
     let response: Response;
     try {
-      response = await apiCreate(asUser('ADMIN'), NEW_USER);
+      response = await apiCreate(await asUser('ADMIN'), NEW_USER);
     } finally {
       output.restore();
     }
@@ -680,16 +690,18 @@ describe('POST /api/admin/users: what is created', () => {
   });
 
   it('gives every account its own password', async () => {
-    const admin = asUser('ADMIN');
+    const admin = await asUser('ADMIN');
     const first = await body(await apiCreate(admin, NEW_USER));
     const second = await body(await apiCreate(admin, { ...NEW_USER, login: 'newbie2' }));
 
     expect(first.temporaryPassword.value).not.toBe(second.temporaryPassword.value);
-    expect(userRow(first.user.id)?.passwordHash).not.toBe(userRow(second.user.id)?.passwordHash);
+    expect((await userRow(first.user.id))?.passwordHash).not.toBe(
+      (await userRow(second.user.id))?.passwordHash,
+    );
   });
 
   it('can be used to sign in, and then requires the first password change', async () => {
-    const { temporaryPassword } = await body(await apiCreate(asUser('ADMIN'), NEW_USER));
+    const { temporaryPassword } = await body(await apiCreate(await asUser('ADMIN'), NEW_USER));
 
     const response = await apiLogin('newbie', temporaryPassword.value);
 
@@ -701,7 +713,7 @@ describe('POST /api/admin/users: what is created', () => {
   });
 
   it('trims the text fields and keeps the spelling of the login as typed', async () => {
-    const response = await apiCreate(asUser('ADMIN'), {
+    const response = await apiCreate(await asUser('ADMIN'), {
       login: '  New.User-1  ',
       firstName: '  Jan ',
       lastName: ' Kowalski  ',
@@ -711,13 +723,13 @@ describe('POST /api/admin/users: what is created', () => {
 
     expect(response.status).toBe(201);
     expect(user).toMatchObject({ login: 'New.User-1', firstName: 'Jan', lastName: 'Kowalski' });
-    expect(userRow(user.id)?.loginNormalized).toBe('new.user-1');
+    expect((await userRow(user.id))?.loginNormalized).toBe('new.user-1');
   });
 
   it('stores names as plain text exactly as sent, leaving escaping to the page that shows them', async () => {
     const markup = { ...NEW_USER, firstName: '<b>Jan</b>', lastName: "O'Brien & Sons" };
 
-    const { user } = await body(await apiCreate(asUser('ADMIN'), markup));
+    const { user } = await body(await apiCreate(await asUser('ADMIN'), markup));
 
     expect(user).toMatchObject({ firstName: '<b>Jan</b>', lastName: "O'Brien & Sons" });
   });
@@ -727,14 +739,14 @@ describe('POST /api/admin/users: what is refused', () => {
   it.each(['backup_admin', 'BACKUP_ADMIN', 'Backup_Admin'])(
     'SEC-52 reserves the account-trap login case-insensitively (%s)',
     async (login) => {
-      db.transaction((tx) => seedHoneytokens(tx));
-      const before = userCount();
+      await db.transaction(async (tx) => await seedHoneytokens(tx));
+      const before = await userCount();
 
-      const response = await apiCreate(asUser('ADMIN'), { ...NEW_USER, login });
+      const response = await apiCreate(await asUser('ADMIN'), { ...NEW_USER, login });
 
       expect(response.status).toBe(400);
       expect(await errorCode(response)).toBe('VALIDATION_ERROR');
-      expect(userCount()).toBe(before);
+      expect(await userCount()).toBe(before);
     },
   );
 
@@ -757,13 +769,13 @@ describe('POST /api/admin/users: what is refused', () => {
     ['a last name that is too long', { lastName: 'x'.repeat(65) }],
     ['a number as a name', { firstName: 7 }],
   ])('rejects %s with 400 and creates nothing', async (_name, patch) => {
-    const before = userCount();
+    const before = await userCount();
 
-    const response = await apiCreate(asUser('ADMIN'), { ...NEW_USER, ...patch });
+    const response = await apiCreate(await asUser('ADMIN'), { ...NEW_USER, ...patch });
 
     expect(response.status).toBe(400);
     expect(await errorCode(response)).toBe('VALIDATION_ERROR');
-    expect(userCount()).toBe(before);
+    expect(await userCount()).toBe(before);
   });
 
   it.each([
@@ -777,12 +789,12 @@ describe('POST /api/admin/users: what is refused', () => {
   ])(
     'rejects an unknown field (%s) instead of ignoring it, and creates nothing',
     async (_name, extra) => {
-      const before = userCount();
+      const before = await userCount();
 
-      const response = await apiCreate(asUser('ADMIN'), { ...NEW_USER, ...extra });
+      const response = await apiCreate(await asUser('ADMIN'), { ...NEW_USER, ...extra });
 
       expect(response.status).toBe(400);
-      expect(userCount()).toBe(before);
+      expect(await userCount()).toBe(before);
     },
   );
 
@@ -792,19 +804,19 @@ describe('POST /api/admin/users: what is refused', () => {
     ['upper case', 'EMPLOYEE1'],
     ['the permanent ADMIN login', 'admin'],
   ])('refuses a login that exists (%s) with 409 LOGIN_ALREADY_EXISTS', async (_name, login) => {
-    const before = userRow(ids.employee1 as string);
-    const count = userCount();
+    const before = await userRow(ids.employee1 as string);
+    const count = await userCount();
 
-    const response = await apiCreate(asUser('ADMIN'), { ...NEW_USER, login });
+    const response = await apiCreate(await asUser('ADMIN'), { ...NEW_USER, login });
 
     expect(response.status).toBe(409);
     expect(await errorCode(response)).toBe('LOGIN_ALREADY_EXISTS');
-    expect(userCount()).toBe(count);
-    expect(userRow(ids.employee1 as string)).toStrictEqual(before);
+    expect(await userCount()).toBe(count);
+    expect(await userRow(ids.employee1 as string)).toStrictEqual(before);
   });
 
   it('does not reveal the password of the refused attempt: a conflict carries no credential', async () => {
-    const response = await apiCreate(asUser('ADMIN'), { ...NEW_USER, login: 'Employee1' });
+    const response = await apiCreate(await asUser('ADMIN'), { ...NEW_USER, login: 'Employee1' });
 
     expect(Object.keys(await body(response))).toStrictEqual(['error']);
   });
@@ -813,10 +825,15 @@ describe('POST /api/admin/users: what is refused', () => {
     // A real driver failure that `mapDbError` does not translate (it is neither a unique nor a
     // foreign-key violation). Each test has its own in-memory database, so this trigger is gone
     // with it.
-    db.run(sql`CREATE TRIGGER fail_user_insert BEFORE INSERT ON users
-      BEGIN SELECT RAISE(ABORT, 'disk-full-simulation'); END`);
+    await db.$client.query(`
+      CREATE FUNCTION fail_user_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'disk-full-simulation'; END;
+      $$;
+      CREATE TRIGGER fail_user_insert BEFORE INSERT ON users
+      FOR EACH ROW EXECUTE FUNCTION fail_user_insert();
+    `);
 
-    const response = await apiCreate(asUser('ADMIN'), NEW_USER);
+    const response = await apiCreate(await asUser('ADMIN'), NEW_USER);
     const text = await response.text();
 
     expect(response.status).toBe(500);
@@ -825,7 +842,9 @@ describe('POST /api/admin/users: what is refused', () => {
   });
 
   it('refuses a body that is not JSON', async () => {
-    const response = await asUser('ADMIN').post(usersRoute, '/api/admin/users', {
+    const response = await (
+      await asUser('ADMIN')
+    ).post(usersRoute, '/api/admin/users', {
       body: '{"login":',
       headers: { 'content-type': 'application/json' },
     });
@@ -838,25 +857,25 @@ describe('POST /api/admin/users: who may call it', () => {
   it.each(['manager1', 'employee1', 'guest1'])(
     '%s receives 403 and nothing is created',
     async (login) => {
-      const count = userCount();
+      const count = await userCount();
 
-      const response = await apiCreate(asUser(login), NEW_USER);
+      const response = await apiCreate(await asUser(login), NEW_USER);
 
       expect(response.status).toBe(403);
       expect(await response.text()).toBe(FORBIDDEN);
-      expect(userCount()).toBe(count);
+      expect(await userCount()).toBe(count);
     },
   );
 
   it('answers an anonymous caller with 401', async () => {
-    const response = await apiCreate(asUser(), NEW_USER);
+    const response = await apiCreate(await asUser(), NEW_USER);
 
     expect(response.status).toBe(401);
     expect(await response.text()).toBe(NOT_SIGNED_IN);
   });
 
   it('refuses an Administrator session that must still change its password', async () => {
-    const response = await apiCreate(asUser('ADMIN', 'INITIAL_PASSWORD_CHANGE'), NEW_USER);
+    const response = await apiCreate(await asUser('ADMIN', 'INITIAL_PASSWORD_CHANGE'), NEW_USER);
 
     expect(response.status).toBe(403);
     expect(await response.text()).toContain(PASSWORD_CHANGE);
@@ -871,7 +890,7 @@ describe('PATCH /api/admin/users/[id]: what may change', () => {
   it('changes the name and the role, and returns the updated account', async () => {
     fakeClock.set(new Date(T0.getTime() + 60_000));
 
-    const response = await apiPatch(asUser('ADMIN'), ids.employee1 as string, {
+    const response = await apiPatch(await asUser('ADMIN'), ids.employee1 as string, {
       firstName: 'Zofia',
       lastName: 'Nowacka',
       role: 'MANAGER',
@@ -895,12 +914,12 @@ describe('PATCH /api/admin/users/[id]: what may change', () => {
     ['only the role', { role: 'GUEST' }],
   ])('changes %s and no other column', async (_name, changes) => {
     const id = ids.employee1 as string;
-    const before = userRow(id);
+    const before = await userRow(id);
     fakeClock.set(new Date(T0.getTime() + 60_000));
 
-    await apiPatch(asUser('ADMIN'), id, changes);
+    await apiPatch(await asUser('ADMIN'), id, changes);
 
-    const after = userRow(id);
+    const after = await userRow(id);
     const expected = {
       ...before,
       ...('firstName' in changes && { firstName: changes.firstName }),
@@ -913,50 +932,49 @@ describe('PATCH /api/admin/users/[id]: what may change', () => {
 
   it('keeps the password, its history and the account sessions as they were', async () => {
     const id = ids.employee1 as string;
-    db.insert(passwordHistory).values({ userId: id, passwordHash: 'older-hash' }).run();
-    asUser('employee1');
-    asUser('employee1');
-    const history = db.select().from(passwordHistory).all();
-    const liveSessions = sessionRows(id);
-    const { passwordHash, mustChangePassword, passwordChangedAt } = userRow(id) as {
+    await db.insert(passwordHistory).values({ userId: id, passwordHash: 'older-hash' });
+    await asUser('employee1');
+    await asUser('employee1');
+    const history = await db.select().from(passwordHistory);
+    const liveSessions = await sessionRows(id);
+    const { passwordHash, mustChangePassword, passwordChangedAt } = (await userRow(id)) as {
       passwordHash: string;
       mustChangePassword: boolean;
       passwordChangedAt: Date | null;
     };
 
-    const response = await apiPatch(asUser('ADMIN'), id, { firstName: 'Zofia', role: 'GUEST' });
+    const response = await apiPatch(await asUser('ADMIN'), id, {
+      firstName: 'Zofia',
+      role: 'GUEST',
+    });
 
     expect(response.status).toBe(200);
-    expect(userRow(id)).toMatchObject({ passwordHash, mustChangePassword, passwordChangedAt });
-    expect(db.select().from(passwordHistory).all()).toStrictEqual(history);
-    expect(sessionRows(id)).toStrictEqual(liveSessions);
+    expect(await userRow(id)).toMatchObject({
+      passwordHash,
+      mustChangePassword,
+      passwordChangedAt,
+    });
+    expect(await db.select().from(passwordHistory)).toStrictEqual(history);
+    expect(await sessionRows(id)).toStrictEqual(liveSessions);
     expect(liveSessions).toHaveLength(2);
     expect(liveSessions.every((s) => s.revokedAt === null)).toBe(true);
   });
 
   it('does not touch any other account', async () => {
-    const others = db
-      .select()
-      .from(users)
-      .all()
-      .filter((u) => u.id !== ids.employee1);
+    const others = (await db.select().from(users)).filter((u) => u.id !== ids.employee1);
 
-    await apiPatch(asUser('ADMIN'), ids.employee1 as string, { firstName: 'Zofia' });
+    await apiPatch(await asUser('ADMIN'), ids.employee1 as string, { firstName: 'Zofia' });
 
-    expect(
-      db
-        .select()
-        .from(users)
-        .all()
-        .filter((u) => u.id !== ids.employee1),
-    ).toStrictEqual(others);
+    expect((await db.select().from(users)).filter((u) => u.id !== ids.employee1)).toStrictEqual(
+      others,
+    );
   });
 
   it('takes effect on the very next request of the person concerned', async () => {
-    const employee = asUser('employee1');
+    const employee = await asUser('employee1');
     const before = await body(await apiMe(employee));
 
-    await apiPatch(asUser('ADMIN'), ids.employee1 as string, { role: 'MANAGER' });
+    await apiPatch(await asUser('ADMIN'), ids.employee1 as string, { role: 'MANAGER' });
     const after = await body(await apiMe(employee));
 
     expect(before.user.role).toBe('EMPLOYEE');
@@ -966,10 +984,12 @@ describe('PATCH /api/admin/users/[id]: what may change', () => {
   });
 
   it('may rename the permanent ADMIN account holder (names are not protected)', async () => {
-    const response = await apiPatch(asUser('ADMIN'), ids.ADMIN as string, { firstName: 'Główny' });
+    const response = await apiPatch(await asUser('ADMIN'), ids.ADMIN as string, {
+      firstName: 'Główny',
+    });
 
     expect(response.status).toBe(200);
-    expect(userRow(ids.ADMIN as string)).toMatchObject({
+    expect(await userRow(ids.ADMIN as string)).toMatchObject({
       firstName: 'Główny',
       roleId: ROLES.ADMINISTRATOR,
     });
@@ -995,13 +1015,13 @@ describe('PATCH /api/admin/users/[id]: what is refused (SEC-28)', () => {
     ['a forbidden key next to a valid one', { firstName: 'Zofia', isBlocked: true }],
   ])('rejects %s with 400 and leaves the row unchanged', async (_name, json) => {
     const id = ids.employee1 as string;
-    const before = userRow(id);
+    const before = await userRow(id);
 
-    const response = await apiPatch(asUser('ADMIN'), id, json);
+    const response = await apiPatch(await asUser('ADMIN'), id, json);
 
     expect(response.status).toBe(400);
     expect(await errorCode(response)).toBe('VALIDATION_ERROR');
-    expect(userRow(id)).toStrictEqual(before);
+    expect(await userRow(id)).toStrictEqual(before);
   });
 
   it.each([
@@ -1013,12 +1033,12 @@ describe('PATCH /api/admin/users/[id]: what is refused (SEC-28)', () => {
     ['a null name', { firstName: null }],
   ])('rejects %s with 400 and leaves the row unchanged', async (_name, json) => {
     const id = ids.employee1 as string;
-    const before = userRow(id);
+    const before = await userRow(id);
 
-    const response = await apiPatch(asUser('ADMIN'), id, json);
+    const response = await apiPatch(await asUser('ADMIN'), id, json);
 
     expect(response.status).toBe(400);
-    expect(userRow(id)).toStrictEqual(before);
+    expect(await userRow(id)).toStrictEqual(before);
   });
 });
 
@@ -1027,35 +1047,38 @@ describe('PATCH /api/admin/users/[id]: the permanent ADMIN account (SEC-29)', ()
     'answers a request to change ADMIN to %s with 409 PROTECTED_ACCOUNT and changes nothing',
     async (role) => {
       const id = ids.ADMIN as string;
-      const before = userRow(id);
+      const before = await userRow(id);
 
-      const response = await apiPatch(asUser('ADMIN'), id, { role });
+      const response = await apiPatch(await asUser('ADMIN'), id, { role });
 
       expect(response.status).toBe(409);
       expect(await errorCode(response)).toBe(PROTECTED);
-      expect(userRow(id)).toStrictEqual(before);
+      expect(await userRow(id)).toStrictEqual(before);
     },
   );
 
   it('does not let a name edit smuggle in a role change on ADMIN', async () => {
     const id = ids.ADMIN as string;
-    const before = userRow(id);
+    const before = await userRow(id);
 
-    const response = await apiPatch(asUser('ADMIN'), id, { firstName: 'Ktoś', role: 'GUEST' });
+    const response = await apiPatch(await asUser('ADMIN'), id, {
+      firstName: 'Ktoś',
+      role: 'GUEST',
+    });
 
     expect(response.status).toBe(409);
-    expect(userRow(id)).toStrictEqual(before); // not even the name was applied
+    expect(await userRow(id)).toStrictEqual(before); // not even the name was applied
   });
 
   it('refuses to hand the Administrator role to anyone else', async () => {
     const id = ids.employee1 as string;
-    const before = userRow(id);
+    const before = await userRow(id);
 
-    const response = await apiPatch(asUser('ADMIN'), id, { role: 'ADMINISTRATOR' });
+    const response = await apiPatch(await asUser('ADMIN'), id, { role: 'ADMINISTRATOR' });
 
     expect(response.status).toBe(409);
     expect(await errorCode(response)).toBe(PROTECTED);
-    expect(userRow(id)).toStrictEqual(before);
+    expect(await userRow(id)).toStrictEqual(before);
   });
 });
 
@@ -1064,47 +1087,53 @@ describe('PATCH /api/admin/users/[id]: who may call it, and on whom', () => {
     '%s receives 403 and the row is unchanged',
     async (login) => {
       const id = ids.employee2 as string;
-      const before = userRow(id);
+      const before = await userRow(id);
 
-      const response = await apiPatch(asUser(login), id, { firstName: 'Zofia' });
+      const response = await apiPatch(await asUser(login), id, { firstName: 'Zofia' });
 
       expect(response.status).toBe(403);
       expect(await response.text()).toBe(FORBIDDEN);
-      expect(userRow(id)).toStrictEqual(before);
+      expect(await userRow(id)).toStrictEqual(before);
     },
   );
 
   it('answers an anonymous caller with 401', async () => {
-    const response = await apiPatch(asUser(), ids.employee2 as string, { firstName: 'Zofia' });
+    const response = await apiPatch(await asUser(), ids.employee2 as string, {
+      firstName: 'Zofia',
+    });
 
     expect(response.status).toBe(401);
   });
 
   it('refuses an Administrator session that must still change its password', async () => {
-    const response = await apiPatch(asUser('ADMIN', 'PASSWORD_EXPIRED'), ids.employee2 as string, {
-      firstName: 'Zofia',
-    });
+    const response = await apiPatch(
+      await asUser('ADMIN', 'PASSWORD_EXPIRED'),
+      ids.employee2 as string,
+      {
+        firstName: 'Zofia',
+      },
+    );
 
     expect(response.status).toBe(403);
     expect(await response.text()).toContain(PASSWORD_CHANGE);
   });
 
   it('answers an unknown account with 404, a malformed id with 400, and a deleted account with 404', async () => {
-    const admin = asUser('ADMIN');
-    db.update(users)
+    const admin = await asUser('ADMIN');
+    await db
+      .update(users)
       .set({ deletedAt: T0 })
-      .where(eq(users.id, ids.guest2 as string))
-      .run();
+      .where(eq(users.id, ids.guest2 as string));
 
     expect((await apiPatch(admin, NO_SUCH_USER, { firstName: 'Zofia' })).status).toBe(404);
     expect((await apiPatch(admin, 'nope', { firstName: 'Zofia' })).status).toBe(400);
     const deleted = await apiPatch(admin, ids.guest2 as string, { firstName: 'Zofia' });
     expect(deleted.status).toBe(404);
-    expect(userRow(ids.guest2 as string)?.firstName).not.toBe('Zofia');
+    expect((await userRow(ids.guest2 as string))?.firstName).not.toBe('Zofia');
   });
 
   it('validates the id before the body: a bad id with a bad body is still one clear refusal', async () => {
-    const response = await apiPatch(asUser('ADMIN'), 'nope', { isBlocked: true });
+    const response = await apiPatch(await asUser('ADMIN'), 'nope', { isBlocked: true });
 
     expect(response.status).toBe(400);
   });
@@ -1124,35 +1153,34 @@ beforeAll(async () => {
 });
 
 /** Gives an account a password it can really sign in with (the seed accounts cannot). */
-const givePassword = (login: string) =>
-  db
+const givePassword = async (login: string) =>
+  await db
     .update(users)
     .set({ passwordHash })
-    .where(eq(users.id, ids[login] as string))
-    .run();
+    .where(eq(users.id, ids[login] as string));
 
-const sessionsAreRevoked = (userId: string) => {
-  const rows = sessionRows(userId);
+const sessionsAreRevoked = async (userId: string) => {
+  const rows = await sessionRows(userId);
   return rows.length > 0 && rows.every((s) => s.revokedAt !== null);
 };
 
 describe('POST /api/admin/users/[id]/block (SEC-18)', () => {
-  beforeEach(() => givePassword('employee1'));
+  beforeEach(async () => await givePassword('employee1'));
 
   it('ends every live session at once: the next request of each one is a 401', async () => {
-    const laptop = asUser('employee1');
-    const phone = asUser('employee1');
+    const laptop = await asUser('employee1');
+    const phone = await asUser('employee1');
     expect((await apiMe(laptop)).status).toBe(200);
     expect((await apiMe(phone)).status).toBe(200);
 
-    const response = await apiBlock(asUser('ADMIN'), ids.employee1 as string);
+    const response = await apiBlock(await asUser('ADMIN'), ids.employee1 as string);
 
     expect(response.status).toBe(200);
     expect(response.headers.get('cache-control')).toBe('no-store');
     expect(await body(response)).toMatchObject({ id: ids.employee1, isBlocked: true });
     // Looked at before any request touches them: a request would revoke them lazily, which would
     // hide a block that forgot to.
-    expect(sessionsAreRevoked(ids.employee1 as string)).toBe(true);
+    expect(await sessionsAreRevoked(ids.employee1 as string)).toBe(true);
     expect((await apiMe(laptop)).status).toBe(401);
     expect((await apiMe(phone)).status).toBe(401);
   });
@@ -1161,7 +1189,7 @@ describe('POST /api/admin/users/[id]/block (SEC-18)', () => {
     const wrongPassword = await apiLogin('employee1', 'not the password');
     expect((await apiLogin('employee1', PASSWORD)).status).toBe(200);
 
-    await apiBlock(asUser('ADMIN'), ids.employee1 as string);
+    await apiBlock(await asUser('ADMIN'), ids.employee1 as string);
     const blocked = await apiLogin('employee1', PASSWORD);
 
     expect(blocked.status).toBe(401);
@@ -1171,18 +1199,20 @@ describe('POST /api/admin/users/[id]/block (SEC-18)', () => {
   });
 
   it('leaves every other account, and its sessions, alone', async () => {
-    const bystander = asUser('employee2');
-    const before = userRow(ids.employee2 as string);
+    const bystander = await asUser('employee2');
+    const before = await userRow(ids.employee2 as string);
 
-    await apiBlock(asUser('ADMIN'), ids.employee1 as string);
+    await apiBlock(await asUser('ADMIN'), ids.employee1 as string);
 
     expect((await apiMe(bystander)).status).toBe(200);
-    expect(userRow(ids.employee2 as string)).toStrictEqual(before);
-    expect(sessionRows(ids.employee2 as string).every((s) => s.revokedAt === null)).toBe(true);
+    expect(await userRow(ids.employee2 as string)).toStrictEqual(before);
+    expect((await sessionRows(ids.employee2 as string)).every((s) => s.revokedAt === null)).toBe(
+      true,
+    );
   });
 
   it('is idempotent: blocking again succeeds and ends in the same state', async () => {
-    const admin = asUser('ADMIN');
+    const admin = await asUser('ADMIN');
 
     const first = await apiBlock(admin, ids.employee1 as string);
     const second = await apiBlock(admin, ids.employee1 as string);
@@ -1190,41 +1220,41 @@ describe('POST /api/admin/users/[id]/block (SEC-18)', () => {
     expect([first.status, second.status]).toStrictEqual([200, 200]);
     expect((await body(second)).isBlocked).toBe(true);
     expect(
-      sessionsAreRevoked(ids.employee1 as string) ||
-        sessionRows(ids.employee1 as string).length === 0,
+      (await sessionsAreRevoked(ids.employee1 as string)) ||
+        (await sessionRows(ids.employee1 as string)).length === 0,
     ).toBe(true);
   });
 
   it('ends a session opened after the first block was set, if the account is somehow still signed in', async () => {
-    const admin = asUser('ADMIN');
+    const admin = await asUser('ADMIN');
     await apiBlock(admin, ids.employee1 as string);
-    const late = asUser('employee1'); // a session that slipped in, e.g. created by another process
+    const late = await asUser('employee1'); // a session that slipped in, e.g. created by another process
 
     await apiBlock(admin, ids.employee1 as string);
 
     // Looked at before any request touches it: a request would revoke it lazily, because the
     // account is blocked, and so hide a repeat that did nothing.
-    expect(sessionsAreRevoked(ids.employee1 as string)).toBe(true);
+    expect(await sessionsAreRevoked(ids.employee1 as string)).toBe(true);
     expect((await apiMe(late)).status).toBe(401);
   });
 
   it('refuses a deleted account with 404, like any other missing one', async () => {
-    db.update(users)
+    await db
+      .update(users)
       .set({ deletedAt: T0 })
-      .where(eq(users.id, ids.employee1 as string))
-      .run();
+      .where(eq(users.id, ids.employee1 as string));
 
-    expect((await apiBlock(asUser('ADMIN'), ids.employee1 as string)).status).toBe(404);
-    expect((await apiBlock(asUser('ADMIN'), NO_SUCH_USER)).status).toBe(404);
+    expect((await apiBlock(await asUser('ADMIN'), ids.employee1 as string)).status).toBe(404);
+    expect((await apiBlock(await asUser('ADMIN'), NO_SUCH_USER)).status).toBe(404);
   });
 });
 
 describe('POST /api/admin/users/[id]/unblock', () => {
-  beforeEach(() => givePassword('employee1'));
+  beforeEach(async () => await givePassword('employee1'));
 
   it('allows signing in again, but a cookie revoked by the block stays dead', async () => {
-    const admin = asUser('ADMIN');
-    const oldSession = asUser('employee1');
+    const admin = await asUser('ADMIN');
+    const oldSession = await asUser('employee1');
     await apiBlock(admin, ids.employee1 as string);
     expect((await apiLogin('employee1', PASSWORD)).status).toBe(401);
 
@@ -1238,36 +1268,36 @@ describe('POST /api/admin/users/[id]/unblock', () => {
   });
 
   it('restores login eligibility only: the password state is exactly as it was', async () => {
-    const admin = asUser('ADMIN');
-    db.update(users)
+    const admin = await asUser('ADMIN');
+    await db
+      .update(users)
       .set({ mustChangePassword: true, temporaryPasswordExpiresAt: new Date(T0.getTime() + 1000) })
-      .where(eq(users.id, ids.employee1 as string))
-      .run();
+      .where(eq(users.id, ids.employee1 as string));
     // Everything but the two fields a block/unblock round trip may legitimately touch.
-    const unrelated = () => ({
-      ...userRow(ids.employee1 as string),
+    const unrelated = async () => ({
+      ...(await userRow(ids.employee1 as string)),
       isBlocked: undefined,
       updatedAt: undefined,
     });
-    const before = unrelated();
+    const before = await unrelated();
 
     await apiBlock(admin, ids.employee1 as string);
     await apiUnblock(admin, ids.employee1 as string);
 
-    expect(userRow(ids.employee1 as string)?.isBlocked).toBe(false);
-    expect(unrelated()).toStrictEqual(before);
+    expect((await userRow(ids.employee1 as string))?.isBlocked).toBe(false);
+    expect(await unrelated()).toStrictEqual(before);
     expect(before).toMatchObject({ mustChangePassword: true }); // the state was not a trivial one
   });
 
   it('keeps an account blocked after an administrator reset until it is explicitly unblocked', async () => {
-    const admin = asUser('ADMIN');
+    const admin = await asUser('ADMIN');
     await apiBlock(admin, ids.employee1 as string);
 
     // What the reset endpoint does to the credential (the endpoint itself is tested below).
     const credential = await issueTemporaryCredential(clock);
-    applyTemporaryCredential(db, ids.employee1 as string, credential);
+    await applyTemporaryCredential(db, ids.employee1 as string, credential);
 
-    expect(userRow(ids.employee1 as string)).toMatchObject({
+    expect(await userRow(ids.employee1 as string)).toMatchObject({
       isBlocked: true,
       mustChangePassword: true,
     });
@@ -1284,19 +1314,19 @@ describe('POST /api/admin/users/[id]/unblock', () => {
   });
 
   it('unblocks only the account it names', async () => {
-    const admin = asUser('ADMIN');
+    const admin = await asUser('ADMIN');
     await apiBlock(admin, ids.employee1 as string);
     await apiBlock(admin, ids.guest1 as string);
 
     await apiUnblock(admin, ids.employee1 as string);
 
-    expect(userRow(ids.employee1 as string)?.isBlocked).toBe(false);
-    expect(userRow(ids.guest1 as string)?.isBlocked).toBe(true);
+    expect((await userRow(ids.employee1 as string))?.isBlocked).toBe(false);
+    expect((await userRow(ids.guest1 as string))?.isBlocked).toBe(true);
   });
 
   it('is idempotent: unblocking an account that is not blocked succeeds and changes nothing', async () => {
-    const admin = asUser('ADMIN');
-    const live = asUser('employee1');
+    const admin = await asUser('ADMIN');
+    const live = await asUser('employee1');
 
     const first = await apiUnblock(admin, ids.employee1 as string);
     const second = await apiUnblock(admin, ids.employee1 as string);
@@ -1306,38 +1336,38 @@ describe('POST /api/admin/users/[id]/unblock', () => {
   });
 
   it('refuses a deleted account with 404', async () => {
-    db.update(users)
+    await db
+      .update(users)
       .set({ deletedAt: T0 })
-      .where(eq(users.id, ids.employee1 as string))
-      .run();
+      .where(eq(users.id, ids.employee1 as string));
 
-    expect((await apiUnblock(asUser('ADMIN'), ids.employee1 as string)).status).toBe(404);
+    expect((await apiUnblock(await asUser('ADMIN'), ids.employee1 as string)).status).toBe(404);
   });
 });
 
 describe('DELETE /api/admin/users/[id] (SEC-19)', () => {
-  beforeEach(() => {
-    givePassword('employee2');
-    db.transaction((tx) => seedTickets(tx));
+  beforeEach(async () => {
+    await givePassword('employee2');
+    await db.transaction(async (tx) => await seedTickets(tx));
   });
 
   it('answers 204 no-store and revokes the session of a logged-in user', async () => {
-    const victim = asUser('employee2');
+    const victim = await asUser('employee2');
     expect((await apiMe(victim)).status).toBe(200);
 
-    const response = await apiDelete(asUser('ADMIN'), ids.employee2 as string);
+    const response = await apiDelete(await asUser('ADMIN'), ids.employee2 as string);
 
     expect(response.status).toBe(204);
     expect(response.headers.get('cache-control')).toBe('no-store');
     expect(await response.text()).toBe('');
     // Looked at before any request touches them: a request would revoke them lazily (the account
     // is deleted), which would hide a deletion that forgot to.
-    expect(sessionsAreRevoked(ids.employee2 as string)).toBe(true);
+    expect(await sessionsAreRevoked(ids.employee2 as string)).toBe(true);
     expect((await apiMe(victim)).status).toBe(401);
   });
 
   it('hides the account from the list, the search and the detail view, and from sign-in', async () => {
-    const admin = asUser('ADMIN');
+    const admin = await asUser('ADMIN');
 
     await apiDelete(admin, ids.employee2 as string);
 
@@ -1351,15 +1381,21 @@ describe('DELETE /api/admin/users/[id] (SEC-19)', () => {
 
   it("keeps the row, so the tickets' foreign keys stay valid", async () => {
     const own = DEMO_TICKETS.employee2ToSelf.id;
-    const ticketsBefore = db.select().from(tickets).all();
+    const ticketsBefore = await db.select().from(tickets);
 
-    await apiDelete(asUser('ADMIN'), ids.employee2 as string);
+    await apiDelete(await asUser('ADMIN'), ids.employee2 as string);
 
-    expect(userRow(ids.employee2 as string)).toMatchObject({ deletedAt: T0 });
-    expect(db.select().from(tickets).all()).toStrictEqual(ticketsBefore);
-    expect(db.all(sql`PRAGMA foreign_key_check`)).toStrictEqual([]);
+    expect(await userRow(ids.employee2 as string)).toMatchObject({ deletedAt: T0 });
+    expect(await db.select().from(tickets)).toStrictEqual(ticketsBefore);
+    expect(
+      (
+        await db.$client.query(
+          'SELECT count(*)::int AS count FROM tickets JOIN users ON tickets.created_by_user_id = users.id',
+        )
+      ).rows[0]?.count,
+    ).toBe(ticketsBefore.length);
     // The ticket the deleted user filed is still there for a Manager, still pointing at them.
-    const listed = await body(await asUser('manager1').get(ticketsRoute, '/api/tickets'));
+    const listed = await body(await (await asUser('manager1')).get(ticketsRoute, '/api/tickets'));
     expect(listed.items.find((t: { id: string }) => t.id === own)).toMatchObject({
       createdByUserId: ids.employee2,
       assignedToUserId: ids.employee2,
@@ -1367,7 +1403,7 @@ describe('DELETE /api/admin/users/[id] (SEC-19)', () => {
   });
 
   it('reserves the login: it cannot be registered again', async () => {
-    const admin = asUser('ADMIN');
+    const admin = await asUser('ADMIN');
     await apiDelete(admin, ids.employee2 as string);
 
     const response = await apiCreate(admin, { ...NEW_USER, login: 'employee2' });
@@ -1377,17 +1413,17 @@ describe('DELETE /api/admin/users/[id] (SEC-19)', () => {
   });
 
   it('leaves every other account alone', async () => {
-    const bystander = asUser('employee1');
-    const before = userRow(ids.employee1 as string);
+    const bystander = await asUser('employee1');
+    const before = await userRow(ids.employee1 as string);
 
-    await apiDelete(asUser('ADMIN'), ids.employee2 as string);
+    await apiDelete(await asUser('ADMIN'), ids.employee2 as string);
 
     expect((await apiMe(bystander)).status).toBe(200);
-    expect(userRow(ids.employee1 as string)).toStrictEqual(before);
+    expect(await userRow(ids.employee1 as string)).toStrictEqual(before);
   });
 
   it('is idempotent: deleting again is another 204 and keeps the time of the first deletion', async () => {
-    const admin = asUser('ADMIN');
+    const admin = await asUser('ADMIN');
 
     const first = await apiDelete(admin, ids.employee2 as string);
     // Later, but inside the administrator's own idle timeout (15 minutes).
@@ -1395,24 +1431,24 @@ describe('DELETE /api/admin/users/[id] (SEC-19)', () => {
     const second = await apiDelete(admin, ids.employee2 as string);
 
     expect([first.status, second.status]).toStrictEqual([204, 204]);
-    expect(userRow(ids.employee2 as string)?.deletedAt).toStrictEqual(T0);
+    expect((await userRow(ids.employee2 as string))?.deletedAt).toStrictEqual(T0);
   });
 
   it('revokes a session that appeared after the first deletion on the repeat', async () => {
-    const admin = asUser('ADMIN');
+    const admin = await asUser('ADMIN');
     await apiDelete(admin, ids.employee2 as string);
-    const late = asUser('employee2');
+    const late = await asUser('employee2');
 
     await apiDelete(admin, ids.employee2 as string);
 
     // Looked at before any request touches it: a request would revoke it lazily, because the
     // account is deleted, and so hide a repeat that did nothing.
-    expect(sessionsAreRevoked(ids.employee2 as string)).toBe(true);
+    expect(await sessionsAreRevoked(ids.employee2 as string)).toBe(true);
     expect((await apiMe(late)).status).toBe(401);
   });
 
   it('answers an account that never existed with 404', async () => {
-    const response = await apiDelete(asUser('ADMIN'), NO_SUCH_USER);
+    const response = await apiDelete(await asUser('ADMIN'), NO_SUCH_USER);
 
     expect(response.status).toBe(404);
     expect(await response.text()).toBe(NOT_FOUND);
@@ -1425,25 +1461,27 @@ describe('the permanent ADMIN account cannot be blocked or deleted (SEC-29)', ()
     ['delete', (c: ApiClient, id: string) => apiDelete(c, id)],
   ])('%s answers 409 PROTECTED_ACCOUNT and changes nothing', async (_name, call) => {
     const id = ids.ADMIN as string;
-    const admin = asUser('ADMIN');
-    const before = userRow(id);
-    const sessionsBefore = sessionRows(id);
+    const admin = await asUser('ADMIN');
+    const before = await userRow(id);
+    const sessionsBefore = await sessionRows(id);
 
     const response = await call(admin, id);
 
     expect(response.status).toBe(409);
     expect(await errorCode(response)).toBe(PROTECTED);
-    expect(userRow(id)).toStrictEqual(before);
+    expect(await userRow(id)).toStrictEqual(before);
     // Nothing was revoked: the administrator is still signed in.
-    expect(sessionRows(id).map((s) => s.revokedAt)).toStrictEqual(sessionsBefore.map(() => null));
+    expect((await sessionRows(id)).map((s) => s.revokedAt)).toStrictEqual(
+      sessionsBefore.map(() => null),
+    );
     expect((await apiMe(admin)).status).toBe(200);
   });
 
   it('treats an unblock of ADMIN as the harmless no-op it is', async () => {
-    const response = await apiUnblock(asUser('ADMIN'), ids.ADMIN as string);
+    const response = await apiUnblock(await asUser('ADMIN'), ids.ADMIN as string);
 
     expect(response.status).toBe(200);
-    expect(userRow(ids.ADMIN as string)?.isBlocked).toBe(false);
+    expect((await userRow(ids.ADMIN as string))?.isBlocked).toBe(false);
   });
 });
 
@@ -1459,20 +1497,20 @@ describe('block, unblock and delete: who may call them', () => {
       '%s receives 403 and nothing happens',
       async (login) => {
         const target = ids.employee2 as string;
-        const bystander = asUser('employee2');
-        const before = userRow(target);
+        const bystander = await asUser('employee2');
+        const before = await userRow(target);
 
-        const response = await call(asUser(login), target);
+        const response = await call(await asUser(login), target);
 
         expect(response.status).toBe(403);
         expect(await response.text()).toBe(FORBIDDEN);
-        expect(userRow(target)).toStrictEqual(before);
+        expect(await userRow(target)).toStrictEqual(before);
         expect((await apiMe(bystander)).status).toBe(200);
       },
     );
 
     it('answers an anonymous caller with 401', async () => {
-      const response = await call(asUser(), ids.employee2 as string);
+      const response = await call(await asUser(), ids.employee2 as string);
 
       expect(response.status).toBe(401);
       expect(await response.text()).toBe(NOT_SIGNED_IN);
@@ -1480,17 +1518,20 @@ describe('block, unblock and delete: who may call them', () => {
 
     it('refuses an Administrator session that must still change its password', async () => {
       const response = await call(
-        asUser('ADMIN', 'INITIAL_PASSWORD_CHANGE'),
+        await asUser('ADMIN', 'INITIAL_PASSWORD_CHANGE'),
         ids.employee2 as string,
       );
 
       expect(response.status).toBe(403);
       expect(await response.text()).toContain(PASSWORD_CHANGE);
-      expect(userRow(ids.employee2 as string)).toMatchObject({ isBlocked: false, deletedAt: null });
+      expect(await userRow(ids.employee2 as string)).toMatchObject({
+        isBlocked: false,
+        deletedAt: null,
+      });
     });
 
     it('answers a malformed id with 400', async () => {
-      expect((await call(asUser('ADMIN'), 'not-a-uuid')).status).toBe(400);
+      expect((await call(await asUser('ADMIN'), 'not-a-uuid')).status).toBe(400);
     });
   });
 });
@@ -1520,38 +1561,33 @@ const apiChooseFirstPassword = (c: ApiClient, newPassword: string) =>
 
 /** Resets as the Administrator, insists that it worked and returns what was handed out. */
 const resetAsAdmin = async (login: string) => {
-  const response = await apiReset(asUser('ADMIN'), ids[login] as string);
+  const response = await apiReset(await asUser('ADMIN'), ids[login] as string);
   expect(response.status).toBe(200);
   return (await body(response)).temporaryPassword as { value: string; expiresAt: string };
 };
 
 /** The account's remembered password hashes, oldest first. */
-const historyOf = (userId: string) =>
-  db
-    .select()
-    .from(passwordHistory)
-    .where(eq(passwordHistory.userId, userId))
-    .all()
-    .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+const historyOf = async (userId: string) =>
+  (await db.select().from(passwordHistory).where(eq(passwordHistory.userId, userId))).sort(
+    (a, b) => a.createdAt.getTime() - b.createdAt.getTime(),
+  );
 
 /** Puts earlier regular passwords of the account into its history, the first being the oldest. */
 async function fillHistory(login: string, passwords: string[]) {
   for (const [index, plaintext] of passwords.entries()) {
-    db.insert(passwordHistory)
-      .values({
-        userId: ids[login] as string,
-        passwordHash: await hashPassword(plaintext),
-        createdAt: new Date(T0.getTime() - (passwords.length - index) * DAY_MS),
-      })
-      .run();
+    await db.insert(passwordHistory).values({
+      userId: ids[login] as string,
+      passwordHash: await hashPassword(plaintext),
+      createdAt: new Date(T0.getTime() - (passwords.length - index) * DAY_MS),
+    });
   }
 }
 
 describe('POST /api/admin/users/[id]/reset-password (SEC-20): the new password', () => {
-  beforeEach(() => givePassword('employee1'));
+  beforeEach(async () => await givePassword('employee1'));
 
   it('hands the Administrator one fresh temporary password, with its deadline, uncacheable', async () => {
-    const response = await apiReset(asUser('ADMIN'), ids.employee1 as string);
+    const response = await apiReset(await asUser('ADMIN'), ids.employee1 as string);
 
     expect(response.status).toBe(200);
     expect(response.headers.get('cache-control')).toBe('no-store');
@@ -1566,11 +1602,11 @@ describe('POST /api/admin/users/[id]/reset-password (SEC-20): the new password',
   });
 
   it('stores what it promised: a hash of that password, owed a change, with the same deadline', async () => {
-    expect(userRow(ids.employee1 as string)).toMatchObject({ mustChangePassword: false });
+    expect(await userRow(ids.employee1 as string)).toMatchObject({ mustChangePassword: false });
 
     const temporary = await resetAsAdmin('employee1');
 
-    const row = userRow(ids.employee1 as string);
+    const row = await userRow(ids.employee1 as string);
     expect(row).toMatchObject({
       mustChangePassword: true,
       temporaryPasswordExpiresAt: new Date(T0.getTime() + TWELVE_HOURS_MS),
@@ -1589,8 +1625,8 @@ describe('POST /api/admin/users/[id]/reset-password (SEC-20): the new password',
   });
 
   it('ends every live session of the account at once', async () => {
-    const laptop = asUser('employee1');
-    const phone = asUser('employee1');
+    const laptop = await asUser('employee1');
+    const phone = await asUser('employee1');
     expect((await apiMe(laptop)).status).toBe(200);
     expect((await apiMe(phone)).status).toBe(200);
 
@@ -1598,7 +1634,7 @@ describe('POST /api/admin/users/[id]/reset-password (SEC-20): the new password',
 
     // Looked at before any request touches them: a request would revoke them lazily, which would
     // hide a reset that forgot to.
-    expect(sessionsAreRevoked(ids.employee1 as string)).toBe(true);
+    expect(await sessionsAreRevoked(ids.employee1 as string)).toBe(true);
     expect((await apiMe(laptop)).status).toBe(401);
     expect((await apiMe(phone)).status).toBe(401);
   });
@@ -1663,14 +1699,14 @@ describe('POST /api/admin/users/[id]/reset-password (SEC-20): the new password',
 });
 
 describe('POST /api/admin/users/[id]/reset-password (SEC-20): the password history', () => {
-  beforeEach(() => givePassword('employee1'));
+  beforeEach(async () => await givePassword('employee1'));
 
   it('moves the password the account had into the history, so it cannot be chosen again', async () => {
-    const hadBefore = userRow(ids.employee1 as string)?.passwordHash;
+    const hadBefore = (await userRow(ids.employee1 as string))?.passwordHash;
 
     const temporary = await resetAsAdmin('employee1');
 
-    expect(historyOf(ids.employee1 as string).map((h) => h.passwordHash)).toStrictEqual([
+    expect((await historyOf(ids.employee1 as string)).map((h) => h.passwordHash)).toStrictEqual([
       hadBefore,
     ]);
     const { client } = await signIn('employee1', temporary.value);
@@ -1682,12 +1718,12 @@ describe('POST /api/admin/users/[id]/reset-password (SEC-20): the password histo
 
   it('keeps the hashes that were already remembered: an older password stays unavailable', async () => {
     await fillHistory('employee1', ['Older password number one 1', 'Older password number two 2']);
-    const remembered = historyOf(ids.employee1 as string).map((h) => h.passwordHash);
-    const hadBefore = userRow(ids.employee1 as string)?.passwordHash as string;
+    const remembered = (await historyOf(ids.employee1 as string)).map((h) => h.passwordHash);
+    const hadBefore = (await userRow(ids.employee1 as string))?.passwordHash as string;
 
     const temporary = await resetAsAdmin('employee1');
 
-    expect(historyOf(ids.employee1 as string).map((h) => h.passwordHash)).toStrictEqual([
+    expect((await historyOf(ids.employee1 as string)).map((h) => h.passwordHash)).toStrictEqual([
       ...remembered,
       hadBefore,
     ]);
@@ -1701,50 +1737,50 @@ describe('POST /api/admin/users/[id]/reset-password (SEC-20): the password histo
       'employee1',
       Array.from({ length: PASSWORD_HISTORY_SIZE }, (_, n) => `Earlier password number ${n} x`),
     );
-    const remembered = historyOf(ids.employee1 as string).map((h) => h.passwordHash);
-    const hadBefore = userRow(ids.employee1 as string)?.passwordHash as string;
+    const remembered = (await historyOf(ids.employee1 as string)).map((h) => h.passwordHash);
+    const hadBefore = (await userRow(ids.employee1 as string))?.passwordHash as string;
     expect(remembered).toHaveLength(PASSWORD_HISTORY_SIZE);
 
     await resetAsAdmin('employee1');
 
-    expect(historyOf(ids.employee1 as string).map((h) => h.passwordHash)).toStrictEqual([
+    expect((await historyOf(ids.employee1 as string)).map((h) => h.passwordHash)).toStrictEqual([
       ...remembered.slice(1),
       hadBefore,
     ]);
   });
 
   it('never files a temporary password: resetting twice remembers only the real one', async () => {
-    const hadBefore = userRow(ids.employee1 as string)?.passwordHash;
+    const hadBefore = (await userRow(ids.employee1 as string))?.passwordHash;
 
     await resetAsAdmin('employee1');
     await resetAsAdmin('employee1'); // the account now holds a temporary password
 
-    expect(historyOf(ids.employee1 as string).map((h) => h.passwordHash)).toStrictEqual([
+    expect((await historyOf(ids.employee1 as string)).map((h) => h.passwordHash)).toStrictEqual([
       hadBefore,
     ]);
   });
 
   it('files nothing for an account whose password was never anything but temporary', async () => {
     const pending = await issueTemporaryCredential(clock);
-    applyTemporaryCredential(db, ids.employee1 as string, pending);
+    await applyTemporaryCredential(db, ids.employee1 as string, pending);
 
     await resetAsAdmin('employee1');
 
-    expect(historyOf(ids.employee1 as string)).toHaveLength(0);
+    expect(await historyOf(ids.employee1 as string)).toHaveLength(0);
   });
 
   it('leaves the history of every other account alone', async () => {
     await fillHistory('employee2', ['Employee two earlier one 1']);
-    const before = historyOf(ids.employee2 as string);
+    const before = await historyOf(ids.employee2 as string);
 
     await resetAsAdmin('employee1');
 
-    expect(historyOf(ids.employee2 as string)).toStrictEqual(before);
+    expect(await historyOf(ids.employee2 as string)).toStrictEqual(before);
   });
 });
 
 describe('POST /api/admin/users/[id]/reset-password (SEC-20): what else it leaves alone', () => {
-  beforeEach(() => givePassword('employee1'));
+  beforeEach(async () => await givePassword('employee1'));
 
   it('changes only the credential and the update stamp of the account', async () => {
     fakeClock.advance(MINUTE_MS); // so a stamp that moved is visible
@@ -1758,23 +1794,23 @@ describe('POST /api/admin/users/[id]/reset-password (SEC-20): what else it leave
       Object.fromEntries(
         Object.entries(row as object).filter(([field]) => !CREDENTIAL_FIELDS.includes(field)),
       );
-    const before = userRow(ids.employee1 as string);
+    const before = await userRow(ids.employee1 as string);
 
     await resetAsAdmin('employee1');
 
-    const after = userRow(ids.employee1 as string);
+    const after = await userRow(ids.employee1 as string);
     expect(strip(after)).toStrictEqual(strip(before));
     expect(after?.updatedAt).toStrictEqual(new Date(T0.getTime() + MINUTE_MS));
     expect(after?.passwordHash).not.toBe(before?.passwordHash);
   });
 
   it('keeps a blocked account blocked, and sign-in impossible until it is unblocked', async () => {
-    const admin = asUser('ADMIN');
+    const admin = await asUser('ADMIN');
     await apiBlock(admin, ids.employee1 as string);
 
     const temporary = await resetAsAdmin('employee1');
 
-    expect(userRow(ids.employee1 as string)).toMatchObject({
+    expect(await userRow(ids.employee1 as string)).toMatchObject({
       isBlocked: true,
       deletedAt: null,
       mustChangePassword: true,
@@ -1790,19 +1826,19 @@ describe('POST /api/admin/users/[id]/reset-password (SEC-20): what else it leave
   });
 
   it('does not touch any other account: its row, its password or its sessions', async () => {
-    givePassword('employee2');
-    const bystander = asUser('employee2');
-    const before = userRow(ids.employee2 as string);
+    await givePassword('employee2');
+    const bystander = await asUser('employee2');
+    const before = await userRow(ids.employee2 as string);
 
     await resetAsAdmin('employee1');
 
-    expect(userRow(ids.employee2 as string)).toStrictEqual(before);
+    expect(await userRow(ids.employee2 as string)).toStrictEqual(before);
     expect((await apiMe(bystander)).status).toBe(200);
     expect((await signIn('employee2', PASSWORD)).response.status).toBe(200);
   });
 
   it('does not end the session of the Administrator who did the reset', async () => {
-    const admin = asUser('ADMIN');
+    const admin = await asUser('ADMIN');
 
     await apiReset(admin, ids.employee1 as string);
 
@@ -1810,13 +1846,13 @@ describe('POST /api/admin/users/[id]/reset-password (SEC-20): what else it leave
   });
 
   it('can reset the permanent ADMIN account like any other (a deliberate decision, see docs)', async () => {
-    const admin = asUser('ADMIN');
-    const loginBefore = userRow(ids.ADMIN as string)?.login;
+    const admin = await asUser('ADMIN');
+    const loginBefore = (await userRow(ids.ADMIN as string))?.login;
 
     const response = await apiReset(admin, ids.ADMIN as string);
 
     expect(response.status).toBe(200);
-    expect(userRow(ids.ADMIN as string)).toMatchObject({
+    expect(await userRow(ids.ADMIN as string)).toMatchObject({
       login: loginBefore,
       mustChangePassword: true,
       isBlocked: false,
@@ -1828,13 +1864,13 @@ describe('POST /api/admin/users/[id]/reset-password (SEC-20): what else it leave
 });
 
 describe('POST /api/admin/users/[id]/reset-password (SEC-20): the plaintext goes nowhere but the response', () => {
-  beforeEach(() => givePassword('employee1'));
+  beforeEach(async () => await givePassword('employee1'));
 
   it('appears in the response body only: not in headers, any table, or any log line', async () => {
     const output = captureOutput();
     let response: Response;
     try {
-      response = await apiReset(asUser('ADMIN'), ids.employee1 as string);
+      response = await apiReset(await asUser('ADMIN'), ids.employee1 as string);
     } finally {
       output.restore();
     }
@@ -1847,14 +1883,14 @@ describe('POST /api/admin/users/[id]/reset-password (SEC-20): the plaintext goes
     expect(output.lines().some((line) => line.includes(secret))).toBe(false);
     // Every application table is checked without dynamically constructing SQL identifiers.
     const tableDumps = [
-      ['users', db.select().from(users).all()],
-      ['sessions', db.select().from(sessions).all()],
-      ['password_history', db.select().from(passwordHistory).all()],
-      ['tickets', db.select().from(tickets).all()],
-      ['roles', db.select().from(roles).all()],
-      ['permissions', db.select().from(permissions).all()],
-      ['role_permissions', db.select().from(rolePermissions).all()],
-      ['security_settings', db.select().from(securitySettings).all()],
+      ['users', await db.select().from(users)],
+      ['sessions', await db.select().from(sessions)],
+      ['password_history', await db.select().from(passwordHistory)],
+      ['tickets', await db.select().from(tickets)],
+      ['roles', await db.select().from(roles)],
+      ['permissions', await db.select().from(permissions)],
+      ['role_permissions', await db.select().from(rolePermissions)],
+      ['security_settings', await db.select().from(securitySettings)],
     ] as const;
     expect(tableDumps).toHaveLength(8);
     for (const [name, rows] of tableDumps) {
@@ -1865,7 +1901,7 @@ describe('POST /api/admin/users/[id]/reset-password (SEC-20): the plaintext goes
   it('is not echoed back by a refused attempt either', async () => {
     const output = captureOutput();
     try {
-      await apiReset(asUser('ADMIN'), ids.employee1 as string, {
+      await apiReset(await asUser('ADMIN'), ids.employee1 as string, {
         newPassword: 'Smuggled secret 123!',
       });
     } finally {
@@ -1877,77 +1913,77 @@ describe('POST /api/admin/users/[id]/reset-password (SEC-20): the plaintext goes
 });
 
 describe('POST /api/admin/users/[id]/reset-password (SEC-20): what it refuses', () => {
-  beforeEach(() => givePassword('employee1'));
+  beforeEach(async () => await givePassword('employee1'));
 
   /** The account exactly as it was: row, history and sessions. */
-  const snapshot = (userId: string) => ({
-    row: userRow(userId),
-    history: historyOf(userId),
-    sessions: sessionRows(userId),
+  const snapshot = async (userId: string) => ({
+    row: await userRow(userId),
+    history: await historyOf(userId),
+    sessions: await sessionRows(userId),
   });
 
   it.each(['manager1', 'manager2', 'employee1', 'employee2', 'guest1', 'guest2'])(
     '%s receives 403, and the target account is untouched',
     async (login) => {
-      const bystander = asUser('employee2');
+      const bystander = await asUser('employee2');
       const target = login === 'employee1' ? ids.employee2 : ids.employee1;
-      const before = snapshot(target as string);
+      const before = await snapshot(target as string);
 
-      const response = await apiReset(asUser(login), target as string);
+      const response = await apiReset(await asUser(login), target as string);
 
       expect(response.status).toBe(403);
       expect(await response.text()).toBe(FORBIDDEN);
-      expect(snapshot(target as string)).toStrictEqual(before);
+      expect(await snapshot(target as string)).toStrictEqual(before);
       expect((await apiMe(bystander)).status).toBe(200);
     },
   );
 
   it('answers an anonymous caller with 401, and the account is untouched', async () => {
-    const before = snapshot(ids.employee1 as string);
+    const before = await snapshot(ids.employee1 as string);
 
-    const response = await apiReset(asUser(), ids.employee1 as string);
+    const response = await apiReset(await asUser(), ids.employee1 as string);
 
     expect(response.status).toBe(401);
     expect(await response.text()).toBe(NOT_SIGNED_IN);
-    expect(snapshot(ids.employee1 as string)).toStrictEqual(before);
+    expect(await snapshot(ids.employee1 as string)).toStrictEqual(before);
   });
 
   it('refuses an Administrator session that must still change its password', async () => {
-    const before = snapshot(ids.employee1 as string);
+    const before = await snapshot(ids.employee1 as string);
 
     const response = await apiReset(
-      asUser('ADMIN', 'INITIAL_PASSWORD_CHANGE'),
+      await asUser('ADMIN', 'INITIAL_PASSWORD_CHANGE'),
       ids.employee1 as string,
     );
 
     expect(response.status).toBe(403);
     expect(await response.text()).toContain(PASSWORD_CHANGE);
-    expect(snapshot(ids.employee1 as string)).toStrictEqual(before);
+    expect(await snapshot(ids.employee1 as string)).toStrictEqual(before);
   });
 
   it('answers 404 for an unknown account, the same way as for any other missing resource', async () => {
-    const response = await apiReset(asUser('ADMIN'), NO_SUCH_USER);
+    const response = await apiReset(await asUser('ADMIN'), NO_SUCH_USER);
 
     expect(response.status).toBe(404);
     expect(await response.text()).toBe(NOT_FOUND);
   });
 
   it('answers 404 for a deleted account and does not touch it', async () => {
-    db.update(users)
+    await db
+      .update(users)
       .set({ deletedAt: T0 })
-      .where(eq(users.id, ids.employee1 as string))
-      .run();
-    const before = snapshot(ids.employee1 as string);
+      .where(eq(users.id, ids.employee1 as string));
+    const before = await snapshot(ids.employee1 as string);
 
-    const response = await apiReset(asUser('ADMIN'), ids.employee1 as string);
+    const response = await apiReset(await asUser('ADMIN'), ids.employee1 as string);
 
     expect(response.status).toBe(404);
     expect(await response.text()).toBe(NOT_FOUND);
-    expect(snapshot(ids.employee1 as string)).toStrictEqual(before);
+    expect(await snapshot(ids.employee1 as string)).toStrictEqual(before);
   });
 
   it('answers 400 for an id that is not a UUID', async () => {
-    expect((await apiReset(asUser('ADMIN'), 'not-a-uuid')).status).toBe(400);
+    expect((await apiReset(await asUser('ADMIN'), 'not-a-uuid')).status).toBe(400);
   });
 
   it.each([
@@ -1957,18 +1993,18 @@ describe('POST /api/admin/users/[id]/reset-password (SEC-20): what it refuses', 
     ['null', null],
     ['text', 'reset'],
   ])('answers 400 when the body is %s, and changes nothing', async (_what, json) => {
-    const before = snapshot(ids.employee1 as string);
+    const before = await snapshot(ids.employee1 as string);
 
-    const response = await apiReset(asUser('ADMIN'), ids.employee1 as string, json);
+    const response = await apiReset(await asUser('ADMIN'), ids.employee1 as string, json);
 
     expect(response.status).toBe(400);
     expect(await errorCode(response)).toBe('VALIDATION_ERROR');
-    expect(snapshot(ids.employee1 as string)).toStrictEqual(before);
+    expect(await snapshot(ids.employee1 as string)).toStrictEqual(before);
   });
 
   it('wants a JSON body: a bodyless post or a form post cannot trigger a reset', async () => {
-    const admin = asUser('ADMIN');
-    const before = snapshot(ids.employee1 as string);
+    const admin = await asUser('ADMIN');
+    const before = await snapshot(ids.employee1 as string);
     const path = `/api/admin/users/${ids.employee1}/reset-password`;
     const params = { id: ids.employee1 as string };
 
@@ -1980,28 +2016,36 @@ describe('POST /api/admin/users/[id]/reset-password (SEC-20): what it refuses', 
     });
 
     expect([bodiless.status, form.status]).toStrictEqual([415, 415]);
-    expect(snapshot(ids.employee1 as string)).toStrictEqual(before);
+    expect(await snapshot(ids.employee1 as string)).toStrictEqual(before);
   });
 });
 
 describe('resetPassword (the service): all or nothing', () => {
-  beforeEach(() => givePassword('employee1'));
+  beforeEach(async () => await givePassword('employee1'));
 
   it('changes nothing at all when ending the sessions fails after the password was replaced', async () => {
-    asUser('employee1'); // a live session, so that revoking it has something to fail on
-    db.run(
-      sql`CREATE TRIGGER fail_revoke BEFORE UPDATE ON sessions BEGIN SELECT RAISE(ABORT, 'boom'); END`,
-    );
+    await asUser('employee1'); // a live session, so that revoking it has something to fail on
+    await db.$client.query(`
+      CREATE FUNCTION fail_revoke() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'boom'; END;
+      $$;
+      CREATE TRIGGER fail_revoke BEFORE UPDATE ON sessions
+      FOR EACH ROW EXECUTE FUNCTION fail_revoke();
+    `);
     const before = {
-      row: userRow(ids.employee1 as string),
-      history: historyOf(ids.employee1 as string),
+      row: await userRow(ids.employee1 as string),
+      history: await historyOf(ids.employee1 as string),
     };
 
-    await expect(resetPassword(db, ids.employee1 as string)).rejects.toThrow('boom');
+    await expect(resetPassword(db, ids.employee1 as string)).rejects.toMatchObject({
+      cause: { message: 'boom' },
+    });
 
-    expect(userRow(ids.employee1 as string)).toStrictEqual(before.row);
-    expect(historyOf(ids.employee1 as string)).toStrictEqual(before.history);
-    expect(sessionRows(ids.employee1 as string).every((s) => s.revokedAt === null)).toBe(true);
+    expect(await userRow(ids.employee1 as string)).toStrictEqual(before.row);
+    expect(await historyOf(ids.employee1 as string)).toStrictEqual(before.history);
+    expect((await sessionRows(ids.employee1 as string)).every((s) => s.revokedAt === null)).toBe(
+      true,
+    );
     // The password that was replaced in the failed attempt still signs in.
     expect((await signIn('employee1', PASSWORD)).response.status).toBe(200);
   });

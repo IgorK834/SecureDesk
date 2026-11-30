@@ -72,13 +72,11 @@ export const DEMO_TICKETS = {
  * or an assignee that someone changed. It must run after the accounts exist, in the same
  * transaction; an account it cannot find is an error, not something to skip silently.
  */
-export function seedTickets(tx: AppTransaction): number {
+export async function seedTickets(tx: AppTransaction): Promise<number> {
   const idByLogin = new Map(
-    tx
-      .select({ id: users.id, loginNormalized: users.loginNormalized })
-      .from(users)
-      .all()
-      .map((row) => [row.loginNormalized, row.id]),
+    (await tx.select({ id: users.id, loginNormalized: users.loginNormalized }).from(users)).map(
+      (row) => [row.loginNormalized, row.id],
+    ),
   );
   const accountId = (login: string): string => {
     const id = idByLogin.get(normalizeLogin(login));
@@ -88,7 +86,7 @@ export function seedTickets(tx: AppTransaction): number {
 
   let created = 0;
   for (const ticket of Object.values<DemoTicket>(DEMO_TICKETS)) {
-    const inserted = tx
+    const inserted = await tx
       .insert(tickets)
       .values({
         id: ticket.id,
@@ -99,8 +97,7 @@ export function seedTickets(tx: AppTransaction): number {
         assignedToUserId: ticket.assignedTo ? accountId(ticket.assignedTo) : null,
       })
       .onConflictDoNothing()
-      .returning({ id: tickets.id })
-      .all();
+      .returning({ id: tickets.id });
     created += inserted.length;
   }
   return created;

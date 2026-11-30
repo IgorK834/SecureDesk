@@ -1,0 +1,2 @@
+ALTER TABLE login_attempts
+  ADD COLUMN sequence bigint GENERATED ALWAYS AS IDENTITY UNIQUE;

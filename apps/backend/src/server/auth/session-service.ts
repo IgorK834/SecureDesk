@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { hash, randomBytes, randomUUID } from 'node:crypto';
 import { and, eq, getTableColumns, isNull, ne } from 'drizzle-orm';
 import { systemAudit, type AuditContext } from '../audit/context';
 import type { AppDb } from '../db/connection';
@@ -46,7 +46,7 @@ export interface ResolvedSession {
 
 /** The digest stored in `sessions.token_hash`. The token has 256 bits of entropy, so a fast hash is enough. */
 export function hashSessionToken(token: string): string {
-  return createHash('sha256').update(token).digest('hex');
+  return hash('sha256', token, 'hex');
 }
 
 function toSessionInfo(row: typeof sessions.$inferSelect): SessionInfo {
@@ -60,66 +60,71 @@ function toSessionInfo(row: typeof sessions.$inferSelect): SessionInfo {
   };
 }
 
-export function createSession(db: SessionDb, userId: string, authStage: AuthStage): CreatedSession {
+export async function createSession(
+  db: SessionDb,
+  userId: string,
+  authStage: AuthStage,
+): Promise<CreatedSession> {
   const token = randomBytes(32).toString('base64url');
   const now = clock.now();
-  const row = db
-    .insert(sessions)
-    .values({
-      userId,
-      tokenHash: hashSessionToken(token),
-      authStage,
-      createdAt: now,
-      lastActivityAt: now,
-      expiresAt: new Date(now.getTime() + SESSION_ABSOLUTE_LIFETIME_MS),
-    })
-    .returning()
-    .get();
-  return { token, session: toSessionInfo(row) };
+  const session: SessionInfo = {
+    id: randomUUID(),
+    userId,
+    authStage,
+    createdAt: now,
+    lastActivityAt: now,
+    expiresAt: new Date(now.getTime() + SESSION_ABSOLUTE_LIFETIME_MS),
+  };
+  await db.insert(sessions).values({ ...session, tokenHash: hashSessionToken(token) });
+  return { token, session };
 }
 
 /**
  * Ends one session. Idempotent, and it keeps the first revocation time when called again.
  */
-export function revokeSession(db: SessionDb, sessionId: string): boolean {
+export async function revokeSession(db: SessionDb, sessionId: string): Promise<boolean> {
   return (
-    db
-      .update(sessions)
-      .set({ revokedAt: clock.now() })
-      .where(and(eq(sessions.id, sessionId), isNull(sessions.revokedAt)))
-      .run().changes > 0
+    ((
+      await db
+        .update(sessions)
+        .set({ revokedAt: clock.now() })
+        .where(and(eq(sessions.id, sessionId), isNull(sessions.revokedAt)))
+    ).rowCount ?? 0) > 0
   );
 }
 
 /** Ends the session a raw token belongs to, if there is one. Unknown or malformed tokens are ignored. */
-export function revokeSessionByToken(db: SessionDb, token: string): void {
+export async function revokeSessionByToken(db: SessionDb, token: string): Promise<void> {
   if (!TOKEN_PATTERN.test(token)) return;
-  db.update(sessions)
+  await db
+    .update(sessions)
     .set({ revokedAt: clock.now() })
-    .where(and(eq(sessions.tokenHash, hashSessionToken(token)), isNull(sessions.revokedAt)))
-    .run();
+    .where(and(eq(sessions.tokenHash, hashSessionToken(token)), isNull(sessions.revokedAt)));
 }
 
 /**
  * Ends every live session of a user (password change, block, delete, reset), optionally sparing
  * one. Returns how many sessions it ended.
  */
-export function revokeAllForUser(
+export async function revokeAllForUser(
   db: SessionDb,
   userId: string,
   options: { exceptSessionId?: string } = {},
-): number {
-  return db
-    .update(sessions)
-    .set({ revokedAt: clock.now() })
-    .where(
-      and(
-        eq(sessions.userId, userId),
-        isNull(sessions.revokedAt),
-        options.exceptSessionId ? ne(sessions.id, options.exceptSessionId) : undefined,
-      ),
-    )
-    .run().changes;
+): Promise<number> {
+  return (
+    (
+      await db
+        .update(sessions)
+        .set({ revokedAt: clock.now() })
+        .where(
+          and(
+            eq(sessions.userId, userId),
+            isNull(sessions.revokedAt),
+            options.exceptSessionId ? ne(sessions.id, options.exceptSessionId) : undefined,
+          ),
+        )
+    ).rowCount ?? 0
+  );
 }
 
 /**
@@ -127,14 +132,14 @@ export function revokeAllForUser(
  * the privileges of a session change (for example after a forced password change), so a token
  * that was ever exposed at the old privilege level stops working.
  */
-export function rotateSession(
+export async function rotateSession(
   db: AppDb,
   current: SessionInfo,
   authStage: AuthStage,
-): CreatedSession {
-  return db.transaction((tx) => {
-    revokeSession(tx, current.id);
-    return createSession(tx, current.userId, authStage);
+): Promise<CreatedSession> {
+  return await db.transaction(async (tx) => {
+    await revokeSession(tx, current.id);
+    return await createSession(tx, current.userId, authStage);
   });
 }
 
@@ -147,17 +152,17 @@ export function rotateSession(
  * found to be expired, or to belong to a blocked or deleted user, is revoked on the spot so it
  * cannot come back to life (for example when the user is unblocked or the idle timeout is raised).
  */
-export function resolveSession(
+export async function resolveSession(
   db: AppDb,
   token: string | undefined,
   context?: Pick<AuditContext, 'requestId' | 'ip'>,
-): ResolvedSession | null {
+): Promise<ResolvedSession | null> {
   // A malformed value cannot be a token we issued, so it never reaches the database.
   if (typeof token !== 'string' || !TOKEN_PATTERN.test(token)) return null;
 
   // One query for the session, its user and the role's permissions. The left join keeps a role
   // without any permission (guest) as a single row with a null permission.
-  const rows = db
+  const rows = await db
     .select({
       session: getTableColumns(sessions),
       user: getTableColumns(users),
@@ -166,8 +171,7 @@ export function resolveSession(
     .from(sessions)
     .innerJoin(users, eq(users.id, sessions.userId))
     .leftJoin(rolePermissions, eq(rolePermissions.roleId, users.roleId))
-    .where(eq(sessions.tokenHash, hashSessionToken(token)))
-    .all();
+    .where(eq(sessions.tokenHash, hashSessionToken(token)));
 
   const first = rows[0];
   if (!first || first.session.revokedAt !== null) return null;
@@ -175,10 +179,10 @@ export function resolveSession(
   const { session, user } = first;
   const nowMs = clock.now().getTime();
   // The idle timeout is read on every request so a change by an administrator applies at once.
-  const idleLimitMs = readSecuritySettings(db).sessionIdleTimeoutMinutes * MINUTE_MS;
+  const idleLimitMs = (await readSecuritySettings(db)).sessionIdleTimeoutMinutes * MINUTE_MS;
 
   if (user.deletedAt !== null || user.isBlocked) {
-    revokeSession(db, session.id);
+    await revokeSession(db, session.id);
     return null;
   }
   const expiry =
@@ -188,23 +192,20 @@ export function resolveSession(
         ? 'IDLE'
         : null;
   if (expiry) {
-    db.transaction(
-      (tx) => {
-        if (revokeSession(tx, session.id)) {
-          systemAudit(context?.requestId, context?.ip).record(
-            tx,
-            {
-              action: 'AUTH_SESSION_EXPIRED',
-              outcome: 'SUCCESS',
-              details: { kind: expiry },
-              subject: { subjectLogin: user.loginNormalized },
-            },
-            'refusal',
-          );
-        }
-      },
-      { behavior: 'immediate' },
-    );
+    await db.transaction(async (tx) => {
+      if (await revokeSession(tx, session.id)) {
+        await systemAudit(context?.requestId, context?.ip).record(
+          tx,
+          {
+            action: 'AUTH_SESSION_EXPIRED',
+            outcome: 'SUCCESS',
+            details: { kind: expiry },
+            subject: { subjectLogin: user.loginNormalized },
+          },
+          'refusal',
+        );
+      }
+    });
     return null;
   }
 
@@ -216,9 +217,9 @@ export function resolveSession(
 }
 
 /** Records activity. Call it only for a request that was authenticated and authorized. */
-export function touchSession(db: SessionDb, sessionId: string): void {
-  db.update(sessions)
+export async function touchSession(db: SessionDb, sessionId: string): Promise<void> {
+  await db
+    .update(sessions)
     .set({ lastActivityAt: clock.now() })
-    .where(and(eq(sessions.id, sessionId), isNull(sessions.revokedAt)))
-    .run();
+    .where(and(eq(sessions.id, sessionId), isNull(sessions.revokedAt)));
 }

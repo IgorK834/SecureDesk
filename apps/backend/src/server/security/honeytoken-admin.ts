@@ -19,30 +19,30 @@ const SAFE_COLUMNS = {
   triggerCount: honeytokens.triggerCount,
 } as const;
 
-export function listHoneytokens(db: AppDb) {
-  return db
-    .select(SAFE_COLUMNS)
-    .from(honeytokens)
-    .orderBy(asc(honeytokens.label), asc(honeytokens.id))
-    .all()
-    .map((row) => ({
-      ...row,
-      lastTriggeredAt: row.lastTriggeredAt?.toISOString() ?? null,
-    }));
+export async function listHoneytokens(db: AppDb) {
+  return (
+    await db
+      .select(SAFE_COLUMNS)
+      .from(honeytokens)
+      .orderBy(asc(honeytokens.label), asc(honeytokens.id))
+  ).map((row) => ({
+    ...row,
+    lastTriggeredAt: row.lastTriggeredAt?.toISOString() ?? null,
+  }));
 }
 
 /** Records and dispatches a marked test without touching last-triggered time or trigger count. */
-export function testHoneytoken(
+export async function testHoneytoken(
   db: AppDb,
   id: string,
   context: { requestId: string; administratorId: string },
 ) {
-  const token = db.select(SAFE_COLUMNS).from(honeytokens).where(eq(honeytokens.id, id)).get();
+  const token = (await db.select(SAFE_COLUMNS).from(honeytokens).where(eq(honeytokens.id, id)))[0];
   if (!token?.enabled) throw new NotFoundError();
 
   registerAlertDispatcher(new CanarytokensDispatcher(db));
   registerAlertDispatcher(new WebhookAlertDispatcher(db));
-  const eventId = recordSecurityEvent(db, {
+  const eventId = await recordSecurityEvent(db, {
     type: 'HONEYTOKEN_TESTED',
     requestId: context.requestId,
     userId: context.administratorId,

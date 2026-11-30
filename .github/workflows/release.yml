@@ -1,0 +1,173 @@
+name: Signed release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          install: 'false'
+      - run: npm run check:lockfile && npm run check:dependencies
+
+  build:
+    needs: audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      prefix: ${{ steps.images.outputs.prefix }}
+      backend_digest: ${{ steps.images.outputs.backend_digest }}
+      frontend_digest: ${{ steps.images.outputs.frontend_digest }}
+      db-tools_digest: ${{ steps.images.outputs.db-tools_digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: images
+        name: Build and publish images
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+          SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]]
+          prefix="ghcr.io/${GITHUB_REPOSITORY,,}"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
+          echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+          for component in backend frontend db-tools; do
+            dockerfile=apps/backend/Dockerfile
+            target=()
+            if [[ "$component" == frontend ]]; then dockerfile=apps/frontend/Dockerfile; fi
+            if [[ "$component" == db-tools ]]; then target=(--target db-tools); fi
+            docker buildx build --push "${target[@]}" --file "$dockerfile" \
+              --label "org.opencontainers.image.source=$SOURCE_URL" \
+              --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              --metadata-file "$RUNNER_TEMP/build-metadata.json" \
+              --tag "$prefix-$component:$GITHUB_REF_NAME" .
+            digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "$RUNNER_TEMP/build-metadata.json")
+            echo "${component}_digest=$digest" >> "$GITHUB_OUTPUT"
+          done
+
+  provenance:
+    needs: build
+    strategy:
+      matrix:
+        component: [backend, frontend, db-tools]
+    permissions:
+      actions: read
+      id-token: write
+      packages: write
+    # The upstream verifier requires the reusable builder's version-tag identity.
+    uses: slsa-framework/slsa-github-generator/.github/workflows/generator_container_slsa3.yml@v2.1.0
+    with:
+      image: ${{ needs.build.outputs.prefix }}-${{ matrix.component }}
+      digest: ${{ needs.build.outputs[format('{0}_digest', matrix.component)] }}
+      registry-username: ${{ github.actor }}
+    secrets:
+      registry-password: ${{ secrets.GITHUB_TOKEN }}
+
+  sign:
+    needs: [build, provenance]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - run: npm run sbom -- --output-file securedesk.cdx.json
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign and attest image digests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+          PREFIX: ${{ needs.build.outputs.prefix }}
+          BACKEND_DIGEST: ${{ needs.build.outputs.backend_digest }}
+          FRONTEND_DIGEST: ${{ needs.build.outputs.frontend_digest }}
+          DB_TOOLS_DIGEST: ${{ needs.build.outputs.db-tools_digest }}
+        run: |
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
+          printf '%s\n' "$PREFIX-backend@$BACKEND_DIGEST" "$PREFIX-frontend@$FRONTEND_DIGEST" \
+            "$PREFIX-db-tools@$DB_TOOLS_DIGEST" > image-digests.txt
+          while IFS= read -r image; do
+            cosign sign --yes "$image"
+            cosign attest --yes --type cyclonedx --predicate securedesk.cdx.json "$image"
+          done < image-digests.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-inventory
+          path: |
+            securedesk.cdx.json
+            image-digests.txt
+          if-no-files-found: error
+
+  release:
+    needs: sign
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-inventory
+          path: release
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Build audit report and package the chart
+        run: |
+          sudo apt-get update && sudo apt-get install -y fonts-dejavu-core fonts-dejavu-extra
+          python -m pip install 'reportlab==4.4.9' 'Pillow==13.0.0'
+          python scripts/build-report.py --module 3 --date "$(date -u +%d.%m.%Y)" \
+            --subtitle 'Raport z realizacji modułu 3 | Audyt i wykrywanie incydentów' \
+            --source docs/course/report-module-3.md --output release/securedesk-audit-report.pdf
+          chart="$RUNNER_TEMP/securedesk"
+          cp -R deploy/helm/securedesk "$chart"
+          mapfile -t images < release/image-digests.txt
+          test "${#images[@]}" -eq 3
+          sed -i -e "s|^  backend:.*|  backend: ${images[0]}|" \
+            -e "s|^  frontend:.*|  frontend: ${images[1]}|" \
+            -e "s|^  dbTools:.*|  dbTools: ${images[2]}|" "$chart/values.yaml"
+          helm package "$chart" --destination release \
+            --version "${GITHUB_REF_NAME#v}" --app-version "$GITHUB_REF_NAME"
+      - name: Publish conventional commit notes and release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          previous=$(git describe --tags --abbrev=0 --match 'v*' HEAD^ 2>/dev/null || true)
+          range=HEAD
+          if [[ -n "$previous" ]]; then range="$previous..HEAD"; fi
+          {
+            echo '## Changes'
+            git log "$range" --extended-regexp --grep='^(feat|fix|perf|refactor|docs|test|build|ci|chore)(\([^)]*\))?!?:' --format='- %s (%h)'
+            echo
+            echo '## Signed image digests'
+            sed 's/^/- /' release/image-digests.txt
+          } > "$RUNNER_TEMP/release-notes.md"
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" release/*

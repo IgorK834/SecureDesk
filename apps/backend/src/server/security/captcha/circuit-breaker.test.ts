@@ -37,8 +37,8 @@ afterEach(() => {
 });
 
 describe('Turnstile internal fallback circuit breaker', () => {
-  it('opens after five unavailable results and closes after five minutes', () => {
-    const db = createMigratedDb();
+  it('opens after five unavailable results and closes after five minutes', async () => {
+    const db = await createMigratedDb();
     for (let count = 1; count < CAPTCHA_FALLBACK_FAILURE_THRESHOLD; count++) {
       observeTurnstileResult('change-password', env, T0, unavailable);
       expect(getCaptchaProvider('change-password', env, db, T0).id).toBe('turnstile');
@@ -64,8 +64,8 @@ describe('Turnstile internal fallback circuit breaker', () => {
     ).toBe('turnstile');
   });
 
-  it('stays fail-closed without the fallback flag and never affects login', () => {
-    const db = createMigratedDb();
+  it('stays fail-closed without the fallback flag and never affects login', async () => {
+    const db = await createMigratedDb();
     const disabled = { ...env, CAPTCHA_FALLBACK: undefined };
     for (let count = 0; count < CAPTCHA_FALLBACK_FAILURE_THRESHOLD + 2; count++) {
       observeTurnstileResult('change-password', disabled, T0, unavailable);
@@ -76,7 +76,7 @@ describe('Turnstile internal fallback circuit breaker', () => {
   });
 
   it('records one provider event for an outage before serving internal challenges', async () => {
-    const db = createMigratedDb();
+    const db = await createMigratedDb();
     for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
     vi.stubGlobal(
       'fetch',
@@ -101,11 +101,9 @@ describe('Turnstile internal fallback circuit breaker', () => {
     expect(getCaptchaProvider('change-password', process.env, db, T0).id).toBe('internal');
     expect(getCaptchaProvider('login', process.env, db, T0).id).toBe('internal');
     expect(
-      db
-        .select()
-        .from(securityEvents)
-        .all()
-        .filter((event) => event.type === 'CAPTCHA_PROVIDER_ERROR'),
+      (await db.select().from(securityEvents)).filter(
+        (event) => event.type === 'CAPTCHA_PROVIDER_ERROR',
+      ),
     ).toHaveLength(1);
   });
 });

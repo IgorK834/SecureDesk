@@ -22,30 +22,31 @@ export const getSecuritySettings = readSecuritySettings;
  * The caller has validated `patch` (`SecuritySettingsPatch`). The database still refuses a length
  * below 12, so even a bug above this function cannot weaken the password rule.
  */
-export function updateSecuritySettings(
+export async function updateSecuritySettings(
   db: AppDb,
   adminId: string,
   patch: SecuritySettingsPatchInput,
   audit: AuditContext = systemAudit(),
-): SecuritySettings {
-  return db.transaction(
-    (tx) => {
-      const before = readSecuritySettings(tx);
-      // `updated_at` is not named here: the table stamps it on insert and on every update.
-      const changed = { ...patch, updatedBy: adminId };
-      tx.insert(securitySettings)
-        .values({ ...DEFAULT_SECURITY_SETTINGS, ...changed, id: 1 })
-        .onConflictDoUpdate({ target: securitySettings.id, set: changed })
-        .run();
-      const after = readSecuritySettings(tx);
-      const changes = (Object.keys(patch) as (keyof SecuritySettings)[])
-        .filter((key) => before[key] !== after[key])
-        .map((key) => ({ key, from: before[key], to: after[key] }));
-      if (changes.length) {
-        audit.record(tx, { action: 'SETTINGS_CHANGED', outcome: 'SUCCESS', details: { changes } });
-      }
-      return after;
-    },
-    { behavior: 'immediate' },
-  );
+): Promise<SecuritySettings> {
+  return await db.transaction(async (tx) => {
+    const before = await readSecuritySettings(tx);
+    // `updated_at` is not named here: the table stamps it on insert and on every update.
+    const changed = { ...patch, updatedBy: adminId };
+    await tx
+      .insert(securitySettings)
+      .values({ ...DEFAULT_SECURITY_SETTINGS, ...changed, id: 1 })
+      .onConflictDoUpdate({ target: securitySettings.id, set: changed });
+    const after = await readSecuritySettings(tx);
+    const changes = (Object.keys(patch) as (keyof SecuritySettings)[])
+      .filter((key) => before[key] !== after[key])
+      .map((key) => ({ key, from: before[key], to: after[key] }));
+    if (changes.length) {
+      await audit.record(tx, {
+        action: 'SETTINGS_CHANGED',
+        outcome: 'SUCCESS',
+        details: { changes },
+      });
+    }
+    return after;
+  });
 }

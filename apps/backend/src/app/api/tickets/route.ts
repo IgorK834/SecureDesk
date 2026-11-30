@@ -18,8 +18,8 @@ export const GET = defineRoute({
   name: 'tickets.list',
   auth: { stages: ['FULLY_AUTHENTICATED'], permission: READ_TICKETS },
   query: ListTicketsQuery,
-  handler: ({ session, query }) => {
-    const { items, total } = listTickets(db, ticketActor(session), query);
+  handler: async ({ session, query }) => {
+    const { items, total } = await listTickets(db, ticketActor(session), query);
     return noStoreJson({ items, limit: query.limit, offset: query.offset, total });
   },
 });
@@ -29,5 +29,6 @@ export const POST = defineRoute({
   name: 'tickets.create',
   auth: { stages: ['FULLY_AUTHENTICATED'], permission: PERMISSIONS.TICKETS_CREATE },
   body: CreateTicketBody,
-  handler: ({ session, body }) => noStoreJson(createTicket(db, ticketActor(session), body), 201),
+  handler: async ({ session, body }) =>
+    noStoreJson(await createTicket(db, ticketActor(session), body), 201),
 });

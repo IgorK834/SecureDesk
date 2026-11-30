@@ -1,17 +1,14 @@
-import Database from 'better-sqlite3';
+import { withE2eDatabase } from './database';
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
-import { credentials, E2E_DATABASE_PATH, EVIDENCE_DIR, login } from './helpers';
+import { credentials, EVIDENCE_DIR, login } from './helpers';
 
-function backdateLiveSessions(milliseconds: number): void {
-  const database = new Database(E2E_DATABASE_PATH);
-  try {
-    database
-      .prepare('UPDATE sessions SET last_activity_at = ? WHERE revoked_at IS NULL')
-      .run(Date.now() - milliseconds);
-  } finally {
-    database.close();
-  }
+async function backdateLiveSessions(milliseconds: number): Promise<void> {
+  await withE2eDatabase((client) =>
+    client.query('UPDATE sessions SET last_activity_at = $1 WHERE revoked_at IS NULL', [
+      new Date(Date.now() - milliseconds),
+    ]),
+  );
 }
 
 test(
@@ -24,7 +21,7 @@ test(
     await page.getByRole('button', { name: 'Save settings' }).click();
     await expect(page.getByText('Settings saved.')).toBeVisible();
 
-    backdateLiveSessions(65_000);
+    await backdateLiveSessions(65_000);
     await page.getByRole('link', { name: 'Users', exact: true }).click();
     await expect(page).toHaveURL(/\/login\?reason=session-expired$/);
     await expect(page.getByText('Your session has expired due to inactivity.')).toBeVisible();

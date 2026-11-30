@@ -12,13 +12,13 @@ const placeholder = 'DECOY_CREDENTIAL_NOT_CONFIGURED';
 export const GET = defineRoute({
   name: 'backup.config_decoy',
   auth: 'public',
-  handler: ({ request, requestId, audit, clientIp }) => {
-    audit.record(db, {
+  handler: async ({ request, requestId, audit, clientIp }) => {
+    await audit.record(db, {
       action: 'DECOY_RESOURCE_ACCESSED',
       outcome: 'SUCCESS',
       details: { resource: '/api/backup/config' },
     });
-    triggerHoneytoken({
+    await triggerHoneytoken({
       tokenId: AWS_DECOY_ID,
       source: 'AWS_KEYS',
       ctx: {

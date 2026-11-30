@@ -12,8 +12,8 @@ const T0 = new Date('2030-01-01T00:00:00.000Z');
 const fakeClock = new FakeClock(T0);
 let db: AppDb;
 
-beforeEach(() => {
-  db = createMigratedDb();
+beforeEach(async () => {
+  db = await createMigratedDb();
   fakeClock.set(T0);
   fakeClock.install();
   clearAlertDispatchers();
@@ -24,7 +24,7 @@ afterEach(async () => {
   clearAlertDispatchers();
   fakeClock.uninstall();
   vi.useRealTimers();
-  db.$client.close();
+  await db.$client.end();
 });
 
 const event = () => ({
@@ -47,7 +47,7 @@ describe('WebhookAlertDispatcher', () => {
       ),
     );
 
-    const eventId = recordSecurityEvent(db, event());
+    const eventId = await recordSecurityEvent(db, event());
     await flushPendingAlerts();
 
     expect(fetchStub).toHaveBeenCalledOnce();
@@ -65,7 +65,9 @@ describe('WebhookAlertDispatcher', () => {
 
   it('SEC-54 returns immediately, retries a failing endpoint, and records FAILED', async () => {
     vi.useFakeTimers();
+    const first = Promise.withResolvers<Response>();
     const fetchStub = vi.fn(async () => new Response(null, { status: 500 }));
+    fetchStub.mockImplementationOnce(() => first.promise);
     registerAlertDispatcher(
       new WebhookAlertDispatcher(
         db,
@@ -76,24 +78,26 @@ describe('WebhookAlertDispatcher', () => {
       ),
     );
 
-    const eventId = recordSecurityEvent(db, event());
+    const eventId = await recordSecurityEvent(db, event());
     expect(eventId).toBeTruthy();
-    expect(fetchStub).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(fetchStub).toHaveBeenCalledOnce());
+    first.resolve(new Response(null, { status: 500 }));
     await flushPendingAlerts();
 
     expect(fetchStub).toHaveBeenCalledTimes(2);
     expect(
-      db
-        .select()
-        .from(securityEvents)
-        .where(eq(securityEvents.id, eventId as string))
-        .get(),
+      (
+        await db
+          .select()
+          .from(securityEvents)
+          .where(eq(securityEvents.id, eventId as string))
+      )[0],
     ).toMatchObject({ alertStatus: 'FAILED' });
   });
 
   it('is off without a URL and rejects an insecure production URL', async () => {
     const record = {
-      id: 'event',
+      id: '00000000-0000-4000-8000-000000000001',
       type: 'DECOY_RESOURCE_ACCESSED',
       severity: 'CRITICAL' as const,
       occurredAt: T0,
@@ -122,7 +126,6 @@ describe('WebhookAlertDispatcher', () => {
   });
 
   it('bounds a retry with the default jitter and delay implementations', async () => {
-    vi.useFakeTimers();
     const fetchStub = vi.fn(async () => new Response(null, { status: 500 }));
     vi.stubGlobal('fetch', fetchStub);
     const dispatcher = new WebhookAlertDispatcher(db, {
@@ -130,7 +133,7 @@ describe('WebhookAlertDispatcher', () => {
       ALERT_WEBHOOK_URL: 'http://webhook-stub.test/events',
     });
     const record = {
-      id: 'event',
+      id: '00000000-0000-4000-8000-000000000001',
       type: 'DECOY_RESOURCE_ACCESSED',
       severity: 'CRITICAL' as const,
       occurredAt: T0,
@@ -145,7 +148,6 @@ describe('WebhookAlertDispatcher', () => {
     const delivery = expect(dispatcher.send(record)).rejects.toThrow(
       'Alert webhook delivery failed.',
     );
-    await vi.advanceTimersByTimeAsync(125);
 
     await delivery;
     expect(fetchStub).toHaveBeenCalledTimes(2);

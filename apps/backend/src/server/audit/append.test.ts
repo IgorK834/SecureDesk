@@ -1,3 +1,4 @@
+import { createTestDb as createDb } from '../../../../../tests/helpers/postgres';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -5,8 +6,7 @@ import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createMigratedDb, insertUser } from '../db/__fixtures__/test-db';
-import { createDb, type AppDb } from '../db/connection';
-import { runMigrations } from '../db/migrate';
+import { type AppDb } from '../db/connection';
 import { auditLog, users, type AuditLogRow } from '../db/schema';
 import { appendAuditEntry, type AuditEntryInput } from './append';
 import { canonicalDetails, canonicalize } from './chain';
@@ -63,14 +63,14 @@ function expectValidChain(rows: AuditLogRow[]) {
 
 describe('appendAuditEntry', () => {
   let db: AppDb;
-  beforeEach(() => {
-    db = createMigratedDb();
+  beforeEach(async () => {
+    db = await createMigratedDb();
   });
-  afterEach(() => db.$client.close());
+  afterEach(async () => await db.$client.end());
 
-  it('SEC-75 stores a UTC timestamp and a versioned hash that an independent implementation reproduces', () => {
-    const actorUserId = insertUser(db);
-    const first = appendAuditEntry(
+  it('SEC-75 stores a UTC timestamp and a versioned hash that an independent implementation reproduces', async () => {
+    const actorUserId = await insertUser(db);
+    const first = await appendAuditEntry(
       db,
       {
         ...input,
@@ -83,8 +83,8 @@ describe('appendAuditEntry', () => {
       },
       time,
     );
-    appendAuditEntry(db, input, time);
-    expectValidChain(db.select().from(auditLog).orderBy(auditLog.seq).all());
+    await appendAuditEntry(db, input, time);
+    expectValidChain(await db.select().from(auditLog).orderBy(auditLog.seq));
 
     expect(first.occurredAt).toBe('2026-11-26T09:15:03.123Z');
     expect(canonicalize(first)).toBe(JSON.stringify(independentFields(first)));
@@ -99,8 +99,8 @@ describe('appendAuditEntry', () => {
     }
   });
 
-  it('stores compact, recursively sorted object keys and preserves array order', () => {
-    const row = appendAuditEntry(
+  it('stores compact, recursively sorted object keys and preserves array order', async () => {
+    const row = await appendAuditEntry(
       db,
       {
         ...input,
@@ -124,40 +124,40 @@ describe('appendAuditEntry', () => {
     expectValidChain([row]);
   });
 
-  it('rolls back the audit entry and sequence allocation with the outer transaction', () => {
-    insertUser(db);
-    expect(() =>
-      db.transaction(
-        (tx) => {
-          tx.update(users).set({ firstName: 'Rolled back' }).run();
-          expect(appendAuditEntry(tx, input, time).seq).toBe(1);
+  it('rolls back the audit entry and sequence allocation with the outer transaction', async () => {
+    await insertUser(db);
+    await expect(
+      (async () =>
+        await db.transaction(async (tx) => {
+          await tx.update(users).set({ firstName: 'Rolled back' });
+          expect((await appendAuditEntry(tx, input, time)).seq).toBe(1);
           throw new Error('roll back both writes');
-        },
-        { behavior: 'immediate' },
-      ),
-    ).toThrow('roll back both writes');
+        }))(),
+    ).rejects.toThrow('roll back both writes');
 
-    expect(db.select().from(auditLog).all()).toEqual([]);
-    expect(db.select().from(users).get()?.firstName).toBe('Test');
-    expect(appendAuditEntry(db, input, time).seq).toBe(1);
+    expect(await db.select().from(auditLog)).toEqual([]);
+    expect((await db.select().from(users))[0]?.firstName).toBe('Test');
+    expect((await appendAuditEntry(db, input, time)).seq).toBe(1);
   });
 
-  it('respects sqlite_sequence when it is ahead of the newest row', () => {
-    const first = appendAuditEntry(db, input, time);
-    db.$client.prepare("UPDATE sqlite_sequence SET seq = 9 WHERE name = 'audit_log'").run();
-    expect(appendAuditEntry(db, input, time)).toMatchObject({ seq: 10, prevHash: first.entryHash });
+  it('keeps the chain gapless when the database identity is ahead of the audit head', async () => {
+    const first = await appendAuditEntry(db, input, time);
+    await db.$client.query("SELECT setval('audit_log_seq_seq', 9)");
+    expect(await appendAuditEntry(db, input, time)).toMatchObject({
+      seq: 2,
+      prevHash: first.entryHash,
+    });
   });
 });
 
 it('SEC-74 places 50 concurrent appends into a gapless, valid chain', async () => {
   const folder = mkdtempSync(join(tmpdir(), 'securedesk-audit-concurrency-'));
   const path = join(folder, 'append.sqlite');
-  const db = createDb(path);
+  const db = await createDb(path);
   const workers: Worker[] = [];
   const gate = new Int32Array(new SharedArrayBuffer(4));
   let ready = 0;
   try {
-    runMigrations(db);
     await Promise.all(
       Array.from(
         { length: 5 },
@@ -170,22 +170,24 @@ it('SEC-74 places 50 concurrent appends into a gapless, valid chain', async () =
         require('tsx/cjs');
         const { createDb } = require(data.connection);
         const { appendAuditEntry } = require(data.append);
-        const db = createDb(data.path);
+        (async () => {
+        const db = createDb(data.url);
         try {
           const gate = new Int32Array(data.gate);
           parentPort.postMessage('ready');
           Atomics.wait(gate, 0, 0);
           for (let i = 0; i < 10; i++) {
-            appendAuditEntry(db, { ...data.input, requestId: data.workerId + ':' + i });
+            await appendAuditEntry(db, { ...data.input, requestId: data.workerId + ':' + i });
           }
         } finally {
-          db.$client.close();
+          await db.$client.end();
         }
+        })().catch((error) => { setImmediate(() => { throw error; }); });
       `,
               {
                 eval: true,
                 workerData: {
-                  path,
+                  url: db.$client.options.connectionString,
                   gate: gate.buffer,
                   workerId,
                   input,
@@ -208,13 +210,13 @@ it('SEC-74 places 50 concurrent appends into a gapless, valid chain', async () =
           }),
       ),
     );
-    const rows = db.select().from(auditLog).orderBy(auditLog.seq).all();
+    const rows = await db.select().from(auditLog).orderBy(auditLog.seq);
     expect(rows).toHaveLength(50);
     expect(new Set(rows.map((row) => row.requestId)).size).toBe(50);
     expectValidChain(rows);
   } finally {
     await Promise.all(workers.map((worker) => worker.terminate()));
-    db.$client.close();
+    await db.$client.end();
     rmSync(folder, { recursive: true, force: true });
   }
 }, 15_000);

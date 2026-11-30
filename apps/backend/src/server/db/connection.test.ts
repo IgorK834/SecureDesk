@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { openConnection } from './connection';
+import { openLegacySqliteConnection as openConnection } from './migrate';
 
 let tmp: string;
 const opened: Database.Database[] = [];

@@ -26,11 +26,11 @@ setUpSharedTestDb();
 const fakeClock = new FakeClock(T0);
 let ids: Record<string, string>;
 
-beforeEach(() => {
+beforeEach(async () => {
   fakeClock.set(T0);
   fakeClock.install();
-  ids = seedWorld(db);
-  db.transaction((tx) => seedTickets(tx));
+  ids = await seedWorld(db);
+  await db.transaction(async (tx) => await seedTickets(tx));
   vi.spyOn(console, 'info').mockImplementation(() => undefined);
 });
 
@@ -54,9 +54,12 @@ const FORBIDDEN = '{"error":{"code":"AUTH_FORBIDDEN","message":"Brak uprawnień"
 const NOT_FOUND = '{"error":{"code":"NOT_FOUND","message":"Nie znaleziono zasobu"}}';
 const PASSWORD_CHANGE = '"code":"AUTH_PASSWORD_CHANGE_REQUIRED"';
 
-const asUser = (login?: string, stage: AuthStage = 'FULLY_AUTHENTICATED'): ApiClient => {
+const asUser = async (
+  login?: string,
+  stage: AuthStage = 'FULLY_AUTHENTICATED',
+): Promise<ApiClient> => {
   const client = createApiClient();
-  if (login) client.signIn(signInAs(db, ids[login] as string, stage));
+  if (login) client.signIn(await signInAs(db, ids[login] as string, stage));
   return client;
 };
 
@@ -70,8 +73,8 @@ const apiAssign = (c: ApiClient, id: string, json: unknown) =>
   c.patch(assigneeRoute, `/api/tickets/${id}/assignee`, { params: { id }, json });
 
 const body = async (response: Response) => JSON.parse(await response.text());
-const rows = () => db.select().from(tickets).orderBy(tickets.id).all();
-const row = (id: string) => db.select().from(tickets).where(eq(tickets.id, id)).get();
+const rows = async () => await db.select().from(tickets).orderBy(tickets.id);
+const row = async (id: string) => (await db.select().from(tickets).where(eq(tickets.id, id)))[0];
 /** Everything a client could compare to tell two answers apart. */
 const fingerprint = async (response: Response) => ({
   status: response.status,
@@ -93,7 +96,7 @@ const READABLE: [login: string, keys: TicketKey[]][] = [
 
 describe('GET /api/tickets: each role lists only what it may read', () => {
   it.each(READABLE)('%s', async (login, keys) => {
-    const response = await apiList(asUser(login));
+    const response = await apiList(await asUser(login));
     const result = await body(response);
 
     expect(response.status).toBe(200);
@@ -105,7 +108,7 @@ describe('GET /api/tickets: each role lists only what it may read', () => {
   });
 
   it('returns exactly the documented fields of a ticket and nothing else', async () => {
-    const { items } = await body(await apiList(asUser('guest1')));
+    const { items } = await body(await apiList(await asUser('guest1')));
 
     expect(items).toHaveLength(1);
     expect(Object.keys(items[0]).sort()).toEqual([
@@ -128,7 +131,7 @@ describe('GET /api/tickets: each role lists only what it may read', () => {
   });
 
   it('shows a ticket created by and assigned to the same employee once', async () => {
-    const { items, total } = await body(await apiList(asUser('employee2')));
+    const { items, total } = await body(await apiList(await asUser('employee2')));
 
     expect(items).toHaveLength(1);
     expect(total).toBe(1);
@@ -141,7 +144,7 @@ describe('GET /api/tickets/[id]: every role against every ticket', () => {
   );
 
   it.each(cases)('%s asks for %s: readable=%s', async (login, key, readable) => {
-    const response = await apiGet(asUser(login), idOf(key));
+    const response = await apiGet(await asUser(login), idOf(key));
 
     if (readable) {
       expect(response.status).toBe(200);
@@ -154,7 +157,7 @@ describe('GET /api/tickets/[id]: every role against every ticket', () => {
 
   // SEC-17: a guest must not be able to tell "not yours" from "does not exist".
   it('SEC-17: answers a ticket the caller may not read exactly like one that does not exist', async () => {
-    const guest = asUser('guest1');
+    const guest = await asUser('guest1');
 
     const someoneElses = await fingerprint(await apiGet(guest, idOf(B)));
     const missing = await fingerprint(await apiGet(guest, NO_SUCH_TICKET));
@@ -166,7 +169,7 @@ describe('GET /api/tickets/[id]: every role against every ticket', () => {
   it.each([['guest1'], ['employee1']])(
     'does the same for %s on the status endpoint',
     async (login) => {
-      const client = asUser(login);
+      const client = await asUser(login);
       // employee1 cannot read A or D; guest1 cannot read B, C, D or E. Use one of each.
       const unreadable = login === 'guest1' ? idOf(B) : idOf(A);
 
@@ -180,7 +183,7 @@ describe('GET /api/tickets/[id]: every role against every ticket', () => {
   );
 
   it('refuses a malformed id before looking anything up', async () => {
-    const response = await apiGet(asUser('manager1'), 'not-a-uuid');
+    const response = await apiGet(await asUser('manager1'), 'not-a-uuid');
 
     expect(response.status).toBe(400);
   });
@@ -201,54 +204,54 @@ describe('every ticket endpoint: who is turned away before the policy is asked',
   it.each(endpoints)(
     '%s answers an anonymous caller with 401 and nothing else',
     async (_, call) => {
-      const before = rows();
+      const before = await rows();
 
-      const response = await call(asUser());
+      const response = await call(await asUser());
 
       expect(response.status).toBe(401);
       expect(await response.text()).toBe(NOT_SIGNED_IN);
-      expect(rows()).toEqual(before);
+      expect(await rows()).toEqual(before);
     },
   );
 
   // The Administrator holds no tickets:* code: administering users is not reading their tickets.
   it.each(endpoints)('%s answers the Administrator with 403 and nothing else', async (_, call) => {
-    const before = rows();
+    const before = await rows();
 
-    const response = await call(asUser('ADMIN'));
+    const response = await call(await asUser('ADMIN'));
 
     expect(response.status).toBe(403);
     expect(await response.text()).toBe(FORBIDDEN);
-    expect(rows()).toEqual(before);
+    expect(await rows()).toEqual(before);
   });
 
   it.each(endpoints)(
     '%s answers a session that owes a password change with 403',
     async (_, call) => {
-      const before = rows();
+      const before = await rows();
 
-      const response = await call(asUser('manager1', 'INITIAL_PASSWORD_CHANGE'));
+      const response = await call(await asUser('manager1', 'INITIAL_PASSWORD_CHANGE'));
       const text = await response.text();
 
       expect(response.status).toBe(403);
       expect(text).toContain(PASSWORD_CHANGE);
       expect(text).not.toContain(DEMO_TICKETS.guest1Unassigned.title);
-      expect(rows()).toEqual(before);
+      expect(await rows()).toEqual(before);
     },
   );
 
   it('applies a permission removed from a role on the very next request', async () => {
-    const guest = asUser('guest1');
+    const guest = await asUser('guest1');
     expect((await apiList(guest)).status).toBe(200);
 
-    db.delete(rolePermissions)
+    await db
+      .delete(rolePermissions)
       .where(
         and(
           eq(rolePermissions.roleId, ROLES.GUEST),
           eq(rolePermissions.permissionId, PERMISSIONS.TICKETS_READ_OWN),
         ),
-      )
-      .run();
+      );
 
     const response = await apiList(guest);
     expect(response.status).toBe(403);
@@ -256,13 +259,11 @@ describe('every ticket endpoint: who is turned away before the policy is asked',
     expect(await (await apiGet(guest, idOf(A))).text()).toBe(FORBIDDEN);
   });
 
-  it('keeps the permission rows the policy relies on', () => {
+  it('keeps the permission rows the policy relies on', async () => {
     // If a code were renamed, the seeded roles would silently lose it; fail here instead.
-    const codes = db
-      .select({ code: permissions.code })
-      .from(permissions)
-      .all()
-      .map(({ code }) => code);
+    const codes = (await db.select({ code: permissions.code }).from(permissions)).map(
+      ({ code }) => code,
+    );
 
     expect(codes).toEqual(
       expect.arrayContaining([
@@ -280,17 +281,19 @@ describe('every ticket endpoint: who is turned away before the policy is asked',
 
 describe('GET /api/tickets: paging', () => {
   const idsOfPage = async (query: string, login = 'manager1') =>
-    (await body(await apiList(asUser(login), query))).items.map((item: { id: string }) => item.id);
+    (await body(await apiList(await asUser(login), query))).items.map(
+      (item: { id: string }) => item.id,
+    );
 
   it('answers with the page, its limit and offset, and the size of the whole list', async () => {
-    const result = await body(await apiList(asUser('manager1'), '?limit=2&offset=1'));
+    const result = await body(await apiList(await asUser('manager1'), '?limit=2&offset=1'));
 
     expect(result).toMatchObject({ limit: 2, offset: 1, total: 5 });
     expect(result.items).toHaveLength(2);
   });
 
   it('defaults to 20 items from the start', async () => {
-    const result = await body(await apiList(asUser('manager1')));
+    const result = await body(await apiList(await asUser('manager1')));
 
     expect(result).toMatchObject({ limit: 20, offset: 0 });
   });
@@ -306,7 +309,7 @@ describe('GET /api/tickets: paging', () => {
   });
 
   it('lists the newest ticket first', async () => {
-    const manager = asUser('manager1');
+    const manager = await asUser('manager1');
     const created: string[] = [];
     for (const title of ['first', 'second', 'third']) {
       fakeClock.advance(MINUTE_MS);
@@ -317,7 +320,7 @@ describe('GET /api/tickets: paging', () => {
   });
 
   it('counts only what the caller may see, not the whole table', async () => {
-    const result = await body(await apiList(asUser('employee1'), '?limit=1'));
+    const result = await body(await apiList(await asUser('employee1'), '?limit=1'));
 
     expect(result.items).toHaveLength(1);
     expect(result.total).toBe(3); // B, C and E; the other two exist but are not theirs
@@ -350,7 +353,7 @@ describe('GET /api/tickets: paging', () => {
   });
 
   it('accepts the largest page, 100', async () => {
-    expect((await apiList(asUser('manager1'), '?limit=100')).status).toBe(200);
+    expect((await apiList(await asUser('manager1'), '?limit=100')).status).toBe(200);
   });
 
   it.each([
@@ -363,7 +366,7 @@ describe('GET /api/tickets: paging', () => {
     '?offset=x',
     '?sort=title',
   ])('refuses the query %s', async (query) => {
-    const response = await apiList(asUser('manager1'), query);
+    const response = await apiList(await asUser('manager1'), query);
 
     expect(response.status).toBe(400);
   });
@@ -373,7 +376,7 @@ describe('POST /api/tickets', () => {
   it.each(['manager1', 'employee1', 'guest1'])(
     'lets %s file a ticket: they are the creator, it is OPEN and nobody is assigned',
     async (login) => {
-      const client = asUser(login);
+      const client = await asUser(login);
 
       const response = await apiCreate(client, { title: 'Nowe zgłoszenie', description: 'Opis' });
       const created = await body(response);
@@ -388,7 +391,7 @@ describe('POST /api/tickets', () => {
         assignedToUserId: null,
       });
       expect(created.id).toMatch(/^[0-9a-f-]{36}$/);
-      expect(row(created.id)).toMatchObject({ createdByUserId: ids[login], status: 'OPEN' });
+      expect(await row(created.id)).toMatchObject({ createdByUserId: ids[login], status: 'OPEN' });
       // The creator can read it back; it shows up in their own list.
       expect((await apiGet(client, created.id)).status).toBe(200);
       expect(
@@ -398,32 +401,34 @@ describe('POST /api/tickets', () => {
   );
 
   it('keeps a new guest ticket from every other guest', async () => {
-    const created = await body(await apiCreate(asUser('guest1'), { title: 'T', description: 'D' }));
+    const created = await body(
+      await apiCreate(await asUser('guest1'), { title: 'T', description: 'D' }),
+    );
 
-    const other = await apiGet(asUser('guest2'), created.id);
+    const other = await apiGet(await asUser('guest2'), created.id);
 
     expect(other.status).toBe(404);
   });
 
   it('files nothing for the Administrator', async () => {
-    const before = rows();
+    const before = await rows();
 
-    const response = await apiCreate(asUser('ADMIN'), { title: 'T', description: 'D' });
+    const response = await apiCreate(await asUser('ADMIN'), { title: 'T', description: 'D' });
 
     expect(response.status).toBe(403);
-    expect(rows()).toEqual(before);
+    expect(await rows()).toEqual(before);
   });
 
   // The script is data. The API stores it exactly as sent and returns it as a JSON string; it is
   // never turned into HTML here, and the client must not render it as HTML either.
   it('stores <script>alert(1)</script> verbatim and returns it as JSON text', async () => {
     const xss = '<script>alert(1)</script>';
-    const guest = asUser('guest1');
+    const guest = await asUser('guest1');
 
     const created = await body(await apiCreate(guest, { title: xss, description: `${xss}&amp;` }));
     const response = await apiGet(guest, created.id);
 
-    expect(row(created.id)).toMatchObject({ title: xss, description: `${xss}&amp;` });
+    expect(await row(created.id)).toMatchObject({ title: xss, description: `${xss}&amp;` });
     expect(response.headers.get('content-type')).toMatch(/^application\/json/);
     expect(await body(response)).toMatchObject({ title: xss, description: `${xss}&amp;` });
   });
@@ -432,15 +437,15 @@ describe('POST /api/tickets', () => {
     const text = 'Zażółć gęślą jaźń 🙂';
 
     const created = await body(
-      await apiCreate(asUser('guest1'), { title: text, description: text }),
+      await apiCreate(await asUser('guest1'), { title: text, description: text }),
     );
 
-    expect(row(created.id)).toMatchObject({ title: text, description: text });
+    expect(await row(created.id)).toMatchObject({ title: text, description: text });
   });
 
   it('removes whitespace around the text but not inside it', async () => {
     const created = await body(
-      await apiCreate(asUser('guest1'), {
+      await apiCreate(await asUser('guest1'), {
         title: '  Dwa  słowa \n',
         description: '\tlinia 1\nlinia 2  ',
       }),
@@ -450,7 +455,7 @@ describe('POST /api/tickets', () => {
   });
 
   it('accepts the longest title (120) and description (5000)', async () => {
-    const response = await apiCreate(asUser('guest1'), {
+    const response = await apiCreate(await asUser('guest1'), {
       title: 't'.repeat(120),
       description: 'd'.repeat(5000),
     });
@@ -484,30 +489,32 @@ describe('POST /api/tickets', () => {
   ];
 
   it.each(INVALID)('refuses %s and files nothing', async (_, input) => {
-    const before = rows();
+    const before = await rows();
 
-    const response = await apiCreate(asUser('manager1'), input);
+    const response = await apiCreate(await asUser('manager1'), input);
 
     expect(response.status).toBe(400);
-    expect(rows()).toEqual(before);
+    expect(await rows()).toEqual(before);
   });
 
   it('refuses a body that is not JSON', async () => {
-    const before = rows();
+    const before = await rows();
 
-    const response = await asUser('guest1').post(ticketsRoute, '/api/tickets', {
+    const response = await (
+      await asUser('guest1')
+    ).post(ticketsRoute, '/api/tickets', {
       body: 'title=T&description=D',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
     });
 
     expect(response.status).toBe(415);
-    expect(rows()).toEqual(before);
+    expect(await rows()).toEqual(before);
   });
 });
 
 describe('PATCH /api/tickets/[id]/status', () => {
   it('lets a Manager set any status on any ticket, in any direction', async () => {
-    const manager = asUser('manager1');
+    const manager = await asUser('manager1');
 
     for (const key of ALL_KEYS) {
       for (const status of ['IN_PROGRESS', 'RESOLVED', 'OPEN'] as const) {
@@ -515,7 +522,7 @@ describe('PATCH /api/tickets/[id]/status', () => {
 
         expect(response.status, `${key} -> ${status}`).toBe(200);
         expect(await body(response)).toMatchObject({ id: idOf(key), status });
-        expect(row(idOf(key))?.status).toBe(status);
+        expect((await row(idOf(key)))?.status).toBe(status);
       }
     }
   });
@@ -523,33 +530,37 @@ describe('PATCH /api/tickets/[id]/status', () => {
   it('refreshes updated_at and leaves created_at alone', async () => {
     fakeClock.advance(5 * MINUTE_MS);
 
-    await apiSetStatus(asUser('manager1'), idOf(A), { status: 'RESOLVED' });
+    await apiSetStatus(await asUser('manager1'), idOf(A), { status: 'RESOLVED' });
 
-    expect(row(idOf(A))).toMatchObject({
+    expect(await row(idOf(A))).toMatchObject({
       createdAt: T0,
       updatedAt: new Date(T0.getTime() + 5 * MINUTE_MS),
     });
   });
 
   it('lets an Employee change the status of a ticket assigned to them', async () => {
-    const employee1 = await apiSetStatus(asUser('employee1'), idOf(B), { status: 'RESOLVED' });
-    const employee2 = await apiSetStatus(asUser('employee2'), idOf(D), { status: 'IN_PROGRESS' });
+    const employee1 = await apiSetStatus(await asUser('employee1'), idOf(B), {
+      status: 'RESOLVED',
+    });
+    const employee2 = await apiSetStatus(await asUser('employee2'), idOf(D), {
+      status: 'IN_PROGRESS',
+    });
 
     expect(employee1.status).toBe(200);
     expect(employee2.status).toBe(200);
-    expect(row(idOf(B))?.status).toBe('RESOLVED');
-    expect(row(idOf(D))?.status).toBe('IN_PROGRESS');
+    expect((await row(idOf(B)))?.status).toBe('RESOLVED');
+    expect((await row(idOf(D)))?.status).toBe('IN_PROGRESS');
   });
 
   // The Employee created C, so may read it, but it was never assigned to them: 403, not 404.
   it('refuses an Employee on a ticket they can read but is not assigned to: 403, unchanged', async () => {
-    const before = rows();
+    const before = await rows();
 
-    const response = await apiSetStatus(asUser('employee1'), idOf(C), { status: 'RESOLVED' });
+    const response = await apiSetStatus(await asUser('employee1'), idOf(C), { status: 'RESOLVED' });
 
     expect(response.status).toBe(403);
     expect(await response.text()).toBe(FORBIDDEN);
-    expect(rows()).toEqual(before);
+    expect(await rows()).toEqual(before);
   });
 
   // An unassigned ticket belongs to nobody they may see: 404, indistinguishable from missing.
@@ -558,20 +569,20 @@ describe('PATCH /api/tickets/[id]/status', () => {
     ['another employee’s ticket', 'employee1', D],
     ['a ticket of a colleague', 'employee2', C],
   ] as const)('answers an Employee on %s with 404 and changes nothing', async (_, login, key) => {
-    const before = rows();
+    const before = await rows();
 
-    const response = await apiSetStatus(asUser(login), idOf(key), { status: 'RESOLVED' });
+    const response = await apiSetStatus(await asUser(login), idOf(key), { status: 'RESOLVED' });
 
     expect(response.status).toBe(404);
     expect(await response.text()).toBe(NOT_FOUND);
-    expect(rows()).toEqual(before);
+    expect(await rows()).toEqual(before);
   });
 
   it.each(['guest1', 'guest2'])(
     'answers %s with 403 for any ticket, their own included, and changes nothing',
     async (login) => {
-      const before = rows();
-      const client = asUser(login);
+      const before = await rows();
+      const client = await asUser(login);
 
       for (const key of ALL_KEYS) {
         const response = await apiSetStatus(client, idOf(key), { status: 'RESOLVED' });
@@ -581,12 +592,14 @@ describe('PATCH /api/tickets/[id]/status', () => {
       expect(
         await (await apiSetStatus(client, NO_SUCH_TICKET, { status: 'RESOLVED' })).text(),
       ).toBe(FORBIDDEN);
-      expect(rows()).toEqual(before);
+      expect(await rows()).toEqual(before);
     },
   );
 
   it('answers a Manager on a ticket that does not exist with 404', async () => {
-    const response = await apiSetStatus(asUser('manager1'), NO_SUCH_TICKET, { status: 'RESOLVED' });
+    const response = await apiSetStatus(await asUser('manager1'), NO_SUCH_TICKET, {
+      status: 'RESOLVED',
+    });
 
     expect(response.status).toBe(404);
   });
@@ -601,18 +614,18 @@ describe('PATCH /api/tickets/[id]/status', () => {
       { status: 'RESOLVED', assignedToUserId: '00000000-0000-4000-8000-000000000001' },
     ],
   ])('refuses %s and changes nothing', async (_, input) => {
-    const before = rows();
+    const before = await rows();
 
-    const response = await apiSetStatus(asUser('manager1'), idOf(A), input);
+    const response = await apiSetStatus(await asUser('manager1'), idOf(A), input);
 
     expect(response.status).toBe(400);
-    expect(rows()).toEqual(before);
+    expect(await rows()).toEqual(before);
   });
 });
 
 describe('PATCH /api/tickets/[id]/assignee', () => {
   it('lets a Manager assign a ticket to an active Employee, and reassign it', async () => {
-    const manager = asUser('manager1');
+    const manager = await asUser('manager1');
 
     const first = await apiAssign(manager, idOf(A), { assignedToUserId: ids.employee1 });
     const second = await apiAssign(manager, idOf(A), { assignedToUserId: ids.employee2 });
@@ -620,36 +633,36 @@ describe('PATCH /api/tickets/[id]/assignee', () => {
     expect(first.status).toBe(200);
     expect(await body(first)).toMatchObject({ id: idOf(A), assignedToUserId: ids.employee1 });
     expect(second.status).toBe(200);
-    expect(row(idOf(A))?.assignedToUserId).toBe(ids.employee2);
+    expect((await row(idOf(A)))?.assignedToUserId).toBe(ids.employee2);
   });
 
   it('gives the assignee the ticket: they can read it and change its status afterwards', async () => {
-    await apiAssign(asUser('manager1'), idOf(A), { assignedToUserId: ids.employee2 });
+    await apiAssign(await asUser('manager1'), idOf(A), { assignedToUserId: ids.employee2 });
 
-    const employee2 = asUser('employee2');
+    const employee2 = await asUser('employee2');
     expect((await apiGet(employee2, idOf(A))).status).toBe(200);
     expect((await apiSetStatus(employee2, idOf(A), { status: 'IN_PROGRESS' })).status).toBe(200);
   });
 
   it('takes the ticket away from the previous assignee', async () => {
-    await apiAssign(asUser('manager1'), idOf(B), { assignedToUserId: ids.employee2 });
+    await apiAssign(await asUser('manager1'), idOf(B), { assignedToUserId: ids.employee2 });
 
-    expect((await apiGet(asUser('employee1'), idOf(B))).status).toBe(404);
-    expect((await apiGet(asUser('employee2'), idOf(B))).status).toBe(200);
+    expect((await apiGet(await asUser('employee1'), idOf(B))).status).toBe(404);
+    expect((await apiGet(await asUser('employee2'), idOf(B))).status).toBe(200);
   });
 
   // Every way an account can fail to qualify gives the same answer, so a Manager cannot probe
   // which accounts exist or why one does not qualify.
   describe('refuses anyone who is not an active Employee, always with the same 400', () => {
     let accounts: Record<string, string>;
-    beforeEach(() => {
+    beforeEach(async () => {
       accounts = {
-        'a blocked employee': insertUser(db, {
+        'a blocked employee': await insertUser(db, {
           login: 'blocked1',
           roleId: ROLES.EMPLOYEE,
           isBlocked: true,
         }),
-        'a deleted employee': insertUser(db, {
+        'a deleted employee': await insertUser(db, {
           login: 'deleted1',
           roleId: ROLES.EMPLOYEE,
           deletedAt: T0,
@@ -669,15 +682,15 @@ describe('PATCH /api/tickets/[id]/assignee', () => {
       'the administrator',
       'an account that does not exist',
     ])('%s', async (kind) => {
-      const before = rows();
-      const manager = asUser('manager1');
+      const before = await rows();
+      const manager = await asUser('manager1');
 
       const response = await apiAssign(manager, idOf(A), { assignedToUserId: accounts[kind] });
       const reference = await apiAssign(manager, idOf(A), { assignedToUserId: NO_SUCH_TICKET });
 
       expect(response.status).toBe(400);
       expect(await fingerprint(response)).toEqual(await fingerprint(reference));
-      expect(rows()).toEqual(before);
+      expect(await rows()).toEqual(before);
     });
   });
 
@@ -686,19 +699,19 @@ describe('PATCH /api/tickets/[id]/assignee', () => {
     ['guest1', 'a Guest'],
     ['ADMIN', 'the Administrator'],
   ])('answers %s (%s) with 403 whatever the ticket, and assigns nothing', async (login) => {
-    const before = rows();
-    const client = asUser(login);
+    const before = await rows();
+    const client = await asUser(login);
 
     const existing = await apiAssign(client, idOf(A), { assignedToUserId: ids.employee1 });
     const missing = await apiAssign(client, NO_SUCH_TICKET, { assignedToUserId: ids.employee1 });
 
     expect(existing.status).toBe(403);
     expect(await fingerprint(existing)).toEqual(await fingerprint(missing));
-    expect(rows()).toEqual(before);
+    expect(await rows()).toEqual(before);
   });
 
   it('answers a Manager on a ticket that does not exist with 404', async () => {
-    const response = await apiAssign(asUser('manager1'), NO_SUCH_TICKET, {
+    const response = await apiAssign(await asUser('manager1'), NO_SUCH_TICKET, {
       assignedToUserId: ids.employee1,
     });
 
@@ -711,11 +724,11 @@ describe('PATCH /api/tickets/[id]/assignee', () => {
     ['a null assignee', { assignedToUserId: null }],
     ['an extra field', { assignedToUserId: 'x', status: 'RESOLVED' }],
   ])('refuses %s and changes nothing', async (_, input) => {
-    const before = rows();
+    const before = await rows();
 
-    const response = await apiAssign(asUser('manager1'), idOf(A), input);
+    const response = await apiAssign(await asUser('manager1'), idOf(A), input);
 
     expect(response.status).toBe(400);
-    expect(rows()).toEqual(before);
+    expect(await rows()).toEqual(before);
   });
 });

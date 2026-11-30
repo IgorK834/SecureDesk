@@ -46,31 +46,30 @@ export class CanarytokensDispatcher implements AlertDispatcher {
       return { outcome: 'SUPPRESSED' };
     }
 
-    const token = this.db
-      .select()
-      .from(honeytokens)
-      .where(eq(honeytokens.id, event.honeytokenId))
-      .get();
+    const token = (
+      await this.db.select().from(honeytokens).where(eq(honeytokens.id, event.honeytokenId))
+    )[0];
     if (!token?.enabled) return { outcome: 'SUPPRESSED' };
 
-    const duplicate = this.db
-      .select({ id: securityEvents.id })
-      .from(securityEvents)
-      .where(
-        and(
-          eq(securityEvents.type, event.type),
-          eq(securityEvents.honeytokenId, token.id),
-          event.ipKey === null
-            ? isNull(securityEvents.ipKey)
-            : eq(securityEvents.ipKey, event.ipKey),
-          gte(
-            securityEvents.occurredAt,
-            new Date(event.occurredAt.getTime() - CANARY_DEDUPLICATION_MS),
+    const duplicate = (
+      await this.db
+        .select({ id: securityEvents.id })
+        .from(securityEvents)
+        .where(
+          and(
+            eq(securityEvents.type, event.type),
+            eq(securityEvents.honeytokenId, token.id),
+            event.ipKey === null
+              ? isNull(securityEvents.ipKey)
+              : eq(securityEvents.ipKey, event.ipKey),
+            gte(
+              securityEvents.occurredAt,
+              new Date(event.occurredAt.getTime() - CANARY_DEDUPLICATION_MS),
+            ),
+            ne(securityEvents.id, event.id),
           ),
-          ne(securityEvents.id, event.id),
-        ),
-      )
-      .get();
+        )
+    )[0];
     if (duplicate) return { outcome: 'SUPPRESSED' };
     if (this.env.CANARY_ALERTS_ENABLED === 'false') return { outcome: 'SUPPRESSED' };
 
@@ -115,13 +114,13 @@ export interface HoneytokenContext {
 }
 
 /** Updates the trap, records its event, and starts alert delivery without awaiting the network. */
-export function triggerHoneytoken(input: {
+export async function triggerHoneytoken(input: {
   tokenId: string;
   source: HoneytokenKind;
   ctx: HoneytokenContext;
-}): string | undefined {
+}): Promise<string | undefined> {
   const now = input.ctx.now ?? clock.now();
-  const updated = input.ctx.db
+  const updated = await input.ctx.db
     .update(honeytokens)
     .set({
       lastTriggeredAt: now,
@@ -133,14 +132,13 @@ export function triggerHoneytoken(input: {
         eq(honeytokens.kind, input.source),
         eq(honeytokens.enabled, true),
       ),
-    )
-    .run();
-  if (updated.changes === 0) return undefined;
+    );
+  if (updated.rowCount === 0) return undefined;
 
   registerAlertDispatcher(new CanarytokensDispatcher(input.ctx.db));
   registerAlertDispatcher(new WebhookAlertDispatcher(input.ctx.db));
   if (input.source === 'AWS_KEYS') {
-    return recordAggregated(input.ctx.db, {
+    return await recordAggregated(input.ctx.db, {
       type: 'DECOY_RESOURCE_ACCESSED',
       requestId: input.ctx.requestId,
       ipKey: input.ctx.ipKey,
@@ -149,7 +147,7 @@ export function triggerHoneytoken(input: {
       details: { resource: '/api/backup/config' },
     });
   }
-  return recordSecurityEvent(input.ctx.db, {
+  return await recordSecurityEvent(input.ctx.db, {
     type: 'HONEYTOKEN_TRIGGERED',
     requestId: input.ctx.requestId,
     ipKey: input.ctx.ipKey,

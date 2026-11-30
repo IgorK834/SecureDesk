@@ -14,6 +14,6 @@ export const POST = defineRoute({
   name: 'admin.security_events.acknowledge',
   auth: { stages: ['FULLY_AUTHENTICATED'], permission: PERMISSIONS.SECURITY_EVENTS_ACKNOWLEDGE },
   params: SecurityEventParams,
-  handler: ({ params, session }) =>
-    noStoreJson(acknowledgeSecurityEvent(db, params.id, session.user.id)),
+  handler: async ({ params, session }) =>
+    noStoreJson(await acknowledgeSecurityEvent(db, params.id, session.user.id)),
 });

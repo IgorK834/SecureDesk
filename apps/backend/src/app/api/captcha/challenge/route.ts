@@ -25,7 +25,7 @@ export const POST = defineRoute({
   name: 'captcha.challenge',
   auth: 'public',
   body: Body,
-  handler: ({ request, body }) => {
+  handler: async ({ request, body }) => {
     const ipKey = getClientIp(request);
     const decision = limiter.consume(ipKey, 20, 60_000);
     if (!decision.allowed) {
@@ -44,7 +44,7 @@ export const POST = defineRoute({
       throw new ApiError(409, 'CAPTCHA_PROVIDER_MISMATCH', 'Wybrany dostawca nie wydaje wyzwań');
     }
     try {
-      const { publicChallenge } = issueInternalChallenge(db, {
+      const { publicChallenge } = await issueInternalChallenge(db, {
         purpose: body.purpose,
         ipKey,
         now,

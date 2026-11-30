@@ -10,5 +10,5 @@ export const dynamic = 'force-dynamic';
 export const GET = defineRoute({
   name: 'admin.honeytokens.list',
   auth: { stages: ['FULLY_AUTHENTICATED'], permission: PERMISSIONS.HONEYTOKENS_READ },
-  handler: () => noStoreJson({ items: listHoneytokens(db) }),
+  handler: async () => noStoreJson({ items: await listHoneytokens(db) }),
 });

@@ -15,18 +15,18 @@ import { assignTicket, createTicket, getTicket, listTickets, updateTicketStatus 
 let db: AppDb;
 let id: Record<string, string>;
 
-beforeEach(() => {
-  db = createMigratedDb();
+beforeEach(async () => {
+  db = await createMigratedDb();
   id = {
-    manager1: insertUser(db, { login: 'manager1', roleId: ROLES.MANAGER }),
-    employee1: insertUser(db, { login: 'employee1', roleId: ROLES.EMPLOYEE }),
-    employee2: insertUser(db, { login: 'employee2', roleId: ROLES.EMPLOYEE }),
-    guest1: insertUser(db, { login: 'guest1', roleId: ROLES.GUEST }),
-    guest2: insertUser(db, { login: 'guest2', roleId: ROLES.GUEST }),
+    manager1: await insertUser(db, { login: 'manager1', roleId: ROLES.MANAGER }),
+    employee1: await insertUser(db, { login: 'employee1', roleId: ROLES.EMPLOYEE }),
+    employee2: await insertUser(db, { login: 'employee2', roleId: ROLES.EMPLOYEE }),
+    guest1: await insertUser(db, { login: 'guest1', roleId: ROLES.GUEST }),
+    guest2: await insertUser(db, { login: 'guest2', roleId: ROLES.GUEST }),
   };
-  db.transaction((tx) => seedTickets(tx));
+  await db.transaction(async (tx) => await seedTickets(tx));
 });
-afterEach(() => db.$client.close());
+afterEach(async () => await db.$client.end());
 
 const actor = (login: string, roleId: keyof typeof ROLES): TicketActor => ({
   id: id[login] as string,
@@ -40,10 +40,10 @@ const noPermissions = (login: string): TicketActor => ({
   permissions: [],
 });
 
-const stored = () => db.select().from(tickets).orderBy(tickets.id).all();
-const thrownBy = (action: () => unknown) => {
+const stored = async () => await db.select().from(tickets).orderBy(tickets.id);
+const thrownBy = async (action: () => Promise<unknown>) => {
   try {
-    action();
+    await action();
   } catch (error) {
     return error;
   }
@@ -53,8 +53,8 @@ const thrownBy = (action: () => unknown) => {
 describe('listTickets', () => {
   const FIRST_PAGE = { limit: 20, offset: 0 };
 
-  it('returns the actor’s tickets newest first, with the size of their whole list', () => {
-    const { items, total } = listTickets(db, employee1(), FIRST_PAGE);
+  it('returns the actor’s tickets newest first, with the size of their whole list', async () => {
+    const { items, total } = await listTickets(db, employee1(), FIRST_PAGE);
 
     expect(total).toBe(3);
     expect(items.map((ticket) => ticket.id)).toEqual([
@@ -64,14 +64,17 @@ describe('listTickets', () => {
     ]);
   });
 
-  it('fails closed: an actor with no permission gets an empty list, not every ticket', () => {
-    expect(listTickets(db, noPermissions('manager1'), FIRST_PAGE)).toEqual({ items: [], total: 0 });
+  it('fails closed: an actor with no permission gets an empty list, not every ticket', async () => {
+    expect(await listTickets(db, noPermissions('manager1'), FIRST_PAGE)).toEqual({
+      items: [],
+      total: 0,
+    });
   });
 });
 
 describe('createTicket', () => {
-  it('makes the actor the creator, starts the ticket OPEN and leaves it unassigned', () => {
-    const created = createTicket(db, guest1(), { title: 'Tytuł', description: 'Opis' });
+  it('makes the actor the creator, starts the ticket OPEN and leaves it unassigned', async () => {
+    const created = await createTicket(db, guest1(), { title: 'Tytuł', description: 'Opis' });
 
     expect(created).toMatchObject({
       title: 'Tytuł',
@@ -80,14 +83,18 @@ describe('createTicket', () => {
       createdByUserId: id.guest1,
       assignedToUserId: null,
     });
-    expect(stored()).toHaveLength(6);
+    expect(await stored()).toHaveLength(6);
   });
 });
 
 describe('getTicket', () => {
-  it('answers a ticket the actor may not read exactly like one that does not exist', () => {
-    const someoneElses = thrownBy(() => getTicket(db, guest1(), DEMO_TICKETS.guest2ToEmployee1.id));
-    const missing = thrownBy(() => getTicket(db, guest1(), '00000000-0000-4000-8000-0000000000ff'));
+  it('answers a ticket the actor may not read exactly like one that does not exist', async () => {
+    const someoneElses = await thrownBy(
+      async () => await getTicket(db, guest1(), DEMO_TICKETS.guest2ToEmployee1.id),
+    );
+    const missing = await thrownBy(
+      async () => await getTicket(db, guest1(), '00000000-0000-4000-8000-0000000000ff'),
+    );
 
     expect(someoneElses).toBeInstanceOf(NotFoundError);
     expect(missing).toBeInstanceOf(NotFoundError);
@@ -98,71 +105,88 @@ describe('getTicket', () => {
     });
   });
 
-  it('answers an actor with no permission with "not found", never with the ticket', () => {
-    expect(() =>
-      getTicket(db, noPermissions('manager1'), DEMO_TICKETS.guest1Unassigned.id),
-    ).toThrow(NotFoundError);
+  it('answers an actor with no permission with "not found", never with the ticket', async () => {
+    await expect(
+      (async () =>
+        await getTicket(db, noPermissions('manager1'), DEMO_TICKETS.guest1Unassigned.id))(),
+    ).rejects.toThrow(NotFoundError);
   });
 });
 
 describe('updateTicketStatus', () => {
-  it('refuses, and changes nothing, when the actor may read the ticket but not change it', () => {
-    const before = stored();
+  it('refuses, and changes nothing, when the actor may read the ticket but not change it', async () => {
+    const before = await stored();
 
-    const error = thrownBy(() =>
-      updateTicketStatus(db, guest1(), DEMO_TICKETS.guest1Unassigned.id, 'RESOLVED'),
+    const error = await thrownBy(
+      async () =>
+        await updateTicketStatus(db, guest1(), DEMO_TICKETS.guest1Unassigned.id, 'RESOLVED'),
     );
 
     expect(error).toBeInstanceOf(ForbiddenError);
-    expect(stored()).toEqual(before);
+    expect(await stored()).toEqual(before);
   });
 
-  it('says "not found" before "forbidden" when the actor may not even read the ticket', () => {
-    expect(() =>
-      updateTicketStatus(db, guest1(), DEMO_TICKETS.guest2ToEmployee1.id, 'RESOLVED'),
-    ).toThrow(NotFoundError);
+  it('says "not found" before "forbidden" when the actor may not even read the ticket', async () => {
+    await expect(
+      (async () =>
+        await updateTicketStatus(db, guest1(), DEMO_TICKETS.guest2ToEmployee1.id, 'RESOLVED'))(),
+    ).rejects.toThrow(NotFoundError);
   });
 
-  it('rolls back: a refused change leaves no half-written row', () => {
-    const before = stored();
+  it('rolls back: a refused change leaves no half-written row', async () => {
+    const before = await stored();
 
-    expect(() =>
-      updateTicketStatus(db, employee1(), DEMO_TICKETS.employee1Own.id, 'RESOLVED'),
-    ).toThrow(ForbiddenError);
+    await expect(
+      (async () =>
+        await updateTicketStatus(db, employee1(), DEMO_TICKETS.employee1Own.id, 'RESOLVED'))(),
+    ).rejects.toThrow(ForbiddenError);
 
-    expect(stored()).toEqual(before);
+    expect(await stored()).toEqual(before);
   });
 });
 
 describe('assignTicket', () => {
-  it('refuses an actor without tickets:assign before looking at the ticket at all', () => {
-    const before = stored();
+  it('refuses an actor without tickets:assign before looking at the ticket at all', async () => {
+    const before = await stored();
 
-    const onExisting = thrownBy(() =>
-      assignTicket(db, employee1(), DEMO_TICKETS.guest1Unassigned.id, id.employee2 as string),
+    const onExisting = await thrownBy(
+      async () =>
+        await assignTicket(
+          db,
+          employee1(),
+          DEMO_TICKETS.guest1Unassigned.id,
+          id.employee2 as string,
+        ),
     );
-    const onMissing = thrownBy(() =>
-      assignTicket(db, employee1(), '00000000-0000-4000-8000-0000000000ff', id.employee2 as string),
+    const onMissing = await thrownBy(
+      async () =>
+        await assignTicket(
+          db,
+          employee1(),
+          '00000000-0000-4000-8000-0000000000ff',
+          id.employee2 as string,
+        ),
     );
 
     expect(onExisting).toBeInstanceOf(ForbiddenError);
     expect(onMissing).toBeInstanceOf(ForbiddenError); // not NotFoundError: it must not reveal anything
-    expect(stored()).toEqual(before);
+    expect(await stored()).toEqual(before);
   });
 
-  it('refuses an actor with no permission at all', () => {
-    expect(() =>
-      assignTicket(
-        db,
-        noPermissions('manager1'),
-        DEMO_TICKETS.guest1Unassigned.id,
-        id.employee1 as string,
-      ),
-    ).toThrow(ForbiddenError);
+  it('refuses an actor with no permission at all', async () => {
+    await expect(
+      (async () =>
+        await assignTicket(
+          db,
+          noPermissions('manager1'),
+          DEMO_TICKETS.guest1Unassigned.id,
+          id.employee1 as string,
+        ))(),
+    ).rejects.toThrow(ForbiddenError);
   });
 
-  it('assigns to an active Employee and reports a 400 for anyone else, with one fixed detail', () => {
-    const assigned = assignTicket(
+  it('assigns to an active Employee and reports a 400 for anyone else, with one fixed detail', async () => {
+    const assigned = await assignTicket(
       db,
       manager(),
       DEMO_TICKETS.guest1Unassigned.id,
@@ -170,8 +194,9 @@ describe('assignTicket', () => {
     );
     expect(assigned.assignedToUserId).toBe(id.employee2);
 
-    const error = thrownBy(() =>
-      assignTicket(db, manager(), DEMO_TICKETS.guest1Unassigned.id, id.guest2 as string),
+    const error = await thrownBy(
+      async () =>
+        await assignTicket(db, manager(), DEMO_TICKETS.guest1Unassigned.id, id.guest2 as string),
     );
     expect(error).toBeInstanceOf(ValidationError);
     expect(error).toMatchObject({ details: { assignedToUserId: 'NOT_AN_ACTIVE_EMPLOYEE' } });

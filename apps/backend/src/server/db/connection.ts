@@ -1,81 +1,92 @@
-import { mkdirSync } from 'node:fs';
-import path from 'node:path';
-import Database from 'better-sqlite3';
-import { drizzle } from 'drizzle-orm/better-sqlite3';
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/node-postgres';
+import { Pool } from 'pg';
 import { advanceAuditAnchor } from '../audit/anchor';
-import { MEMORY_DB } from './config';
+import { logEvent } from '../security/log-event';
 import * as schema from './schema';
 
-/**
- * Side-effect-free connection factory. Every SecureDesk connection, however it is created,
- * goes through here so that foreign keys are always enforced by the database itself.
- */
-export function openConnection(dbPath: string): Database.Database {
-  if (dbPath !== MEMORY_DB) {
-    mkdirSync(path.dirname(dbPath), { recursive: true });
-  }
-  const sqlite = new Database(dbPath);
-  sqlite.pragma('journal_mode = WAL');
-  sqlite.pragma('foreign_keys = ON');
-  sqlite.pragma('busy_timeout = 5000');
-  return sqlite;
-}
+type AuditHook = (db: AppDb, entries: readonly schema.AuditLogRow[]) => void;
 
 export function createDb(
-  dbPath: string,
-  afterAuditCommit?: (db: AppDb, entries: readonly schema.AuditLogRow[]) => void,
+  connectionString: string,
+  afterAuditCommit?: AuditHook,
+  anchorFile?: string,
 ) {
-  const sqlite = openConnection(dbPath);
-  const db = drizzle(sqlite, { schema });
+  const pool = new Pool({
+    connectionString,
+    max: 10,
+    idleTimeoutMillis: 30_000,
+    connectionTimeoutMillis: 5_000,
+    statement_timeout: 15_000,
+  });
+  pool.on('error', () => logEvent('db.pool.error', 'system'));
+  const address = new URL(connectionString);
+  const databaseKey = address.host + address.pathname;
+  const db = Object.assign(drizzle(pool, { schema }), { anchorFile, databaseKey });
   const transaction = db.transaction.bind(db);
-  let active: AuditWrite | undefined;
-  db.transaction = (run, config) => {
-    const parent = active;
-    const write: AuditWrite = { entries: [] };
-    active = write;
-    try {
-      const result = transaction((tx) => trackAuditWrite(tx, write, run), config);
-      if (write.entries.length) {
-        if (parent) parent.entries.push(...write.entries);
-        else if (!sqlite.inTransaction) {
-          advanceAuditAnchor(db);
-          afterAuditCommit?.(db, write.entries);
-        }
+  db.transaction = async (run, options) => {
+    for (let attempt = 0; ; attempt++) {
+      const entries: schema.AuditLogRow[] = [];
+      let result;
+      try {
+        result = await transaction(async (tx) => {
+          // Services previously used BEGIN IMMEDIATE to serialize state transitions. Take
+          // the database-wide application lock before reading any state in each transaction.
+          await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('securedesk-writes'))`);
+          return trackAuditWrites(tx, entries, anchorFile, run);
+        }, options);
+      } catch (error) {
+        if (attempt === 2 || !retryableTransactionError(error)) throw error;
+        continue;
+      }
+      if (entries.length) {
+        await advanceAuditAnchor(db);
+        afterAuditCommit?.(db, entries);
       }
       return result;
-    } finally {
-      active = parent;
     }
   };
   return db;
 }
 
 export type AppDb = ReturnType<typeof createDb>;
-
-/** The `tx` handed to the callback of `db.transaction()`. */
 export type AppTransaction = Parameters<Parameters<AppDb['transaction']>[0]>[0];
 
-interface AuditWrite {
-  entries: schema.AuditLogRow[];
-}
-const auditWrites = new WeakMap<AppTransaction, AuditWrite>();
+// Next.js can load the connection and its callers from separate server bundles.
+const auditWrites = Symbol.for('securedesk.auditWrites');
+type TrackedTransaction = AppTransaction & {
+  [auditWrites]?: { entries: schema.AuditLogRow[]; anchorFile: string | undefined };
+};
 
-function trackAuditWrite<T>(
+async function trackAuditWrites<T>(
   tx: AppTransaction,
-  write: AuditWrite,
-  run: (tx: AppTransaction) => T,
-): T {
+  entries: schema.AuditLogRow[],
+  anchorFile: string | undefined,
+  run: (tx: AppTransaction) => Promise<T>,
+): Promise<T> {
+  (tx as TrackedTransaction)[auditWrites] = { entries, anchorFile };
   const savepoint = tx.transaction.bind(tx);
-  auditWrites.set(tx, write);
-  tx.transaction = (nested) => {
-    const child: AuditWrite = { entries: [] };
-    const result = savepoint((inner) => trackAuditWrite(inner, child, nested));
-    write.entries.push(...child.entries);
+  tx.transaction = async (nested) => {
+    const child: schema.AuditLogRow[] = [];
+    const result = await savepoint((inner) => trackAuditWrites(inner, child, anchorFile, nested));
+    entries.push(...child);
     return result;
   };
   return run(tx);
 }
 
+function retryableTransactionError(error: unknown): boolean {
+  for (let depth = 0; depth < 5 && error && typeof error === 'object'; depth++) {
+    if ('code' in error && (error.code === '40001' || error.code === '40P01')) return true;
+    error = 'cause' in error ? error.cause : undefined;
+  }
+  return false;
+}
+
 export function markAuditAppended(tx: AppTransaction, row: schema.AuditLogRow): void {
-  auditWrites.get(tx)?.entries.push(row);
+  (tx as TrackedTransaction)[auditWrites]?.entries.push(row);
+}
+
+export function transactionAnchorFile(tx: AppTransaction): string | undefined {
+  return (tx as TrackedTransaction)[auditWrites]?.anchorFile;
 }

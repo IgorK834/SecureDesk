@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { ResolvedSession } from '../auth/session-service';
 import { createMigratedDb, insertUser } from '../db/__fixtures__/test-db';
 import type { AppDb } from '../db/connection';
@@ -34,8 +34,8 @@ const SCENARIO = [
   ['manager1ToEmployee1', 'manager1', 'employee1'],
 ] as const;
 
-beforeAll(() => {
-  db = createMigratedDb();
+beforeEach(async () => {
+  db = await createMigratedDb();
   const roleOf = (login: string): RoleId =>
     login.startsWith('manager')
       ? ROLES.MANAGER
@@ -46,10 +46,10 @@ beforeAll(() => {
           : ROLES.ADMINISTRATOR;
 
   for (const login of ['ADMIN', 'manager1', 'employee1', 'employee2', 'guest1', 'guest2']) {
-    user[login] = insertUser(db, { login, roleId: roleOf(login) });
+    user[login] = await insertUser(db, { login, roleId: roleOf(login) });
   }
   for (const [key, creator, assignee] of SCENARIO) {
-    const [row] = db
+    const [row] = await db
       .insert(tickets)
       .values({
         title: key,
@@ -57,14 +57,13 @@ beforeAll(() => {
         createdByUserId: user[creator] as string,
         assignedToUserId: assignee ? (user[assignee] as string) : null,
       })
-      .returning({ id: tickets.id })
-      .all();
+      .returning({ id: tickets.id });
     ticketIds[key] = (row as { id: string }).id;
   }
 });
-afterAll(() => db.$client.close());
+afterEach(async () => await db.$client.end());
 
-// Built on demand: the user ids exist only after `beforeAll` has inserted the users.
+// Built on demand: the user ids exist only after `beforeEach` has inserted the users.
 const ACTOR_DEFS = {
   manager1: ['manager1', ROLES.MANAGER],
   employee1: ['employee1', ROLES.EMPLOYEE],
@@ -83,13 +82,9 @@ const actor = (name: ActorName): TicketActor => {
 type TicketKey = (typeof SCENARIO)[number][0];
 
 const idsOf = (...keys: TicketKey[]) => keys.map((key) => ticketIds[key] as string).sort();
-const allRows = () => db.select().from(tickets).all();
-const listedFor = (actor: TicketActor) =>
-  db
-    .select({ id: tickets.id })
-    .from(tickets)
-    .where(ticketListFilter(actor))
-    .all()
+const allRows = async () => await db.select().from(tickets);
+const listedFor = async (actor: TicketActor) =>
+  (await db.select({ id: tickets.id }).from(tickets).where(ticketListFilter(actor)))
     .map((row) => row.id)
     .sort();
 
@@ -117,8 +112,8 @@ const READABLE: [ActorName, TicketKey[]][] = [
 ];
 
 describe('ticketListFilter (the SQL condition)', () => {
-  it.each(READABLE)('lets %s list exactly the tickets they may read', (name, keys) => {
-    expect(listedFor(actor(name))).toEqual(idsOf(...keys));
+  it.each(READABLE)('lets %s list exactly the tickets they may read', async (name, keys) => {
+    expect(await listedFor(actor(name))).toEqual(idsOf(...keys));
   });
 
   it('applies no restriction only to the role that reads all tickets', () => {
@@ -128,35 +123,37 @@ describe('ticketListFilter (the SQL condition)', () => {
     }
   });
 
-  it('fails closed: a role with no ticket permission matches nothing, never everything', () => {
-    expect(listedFor({ id: user.guest1 as string, permissions: [] })).toEqual([]);
+  it('fails closed: a role with no ticket permission matches nothing, never everything', async () => {
+    expect(await listedFor({ id: user.guest1 as string, permissions: [] })).toEqual([]);
   });
 
-  it('ignores a permission code that does not exist', () => {
+  it('ignores a permission code that does not exist', async () => {
     const actor = {
       id: user.manager1 as string,
       permissions: ['tickets:read:everything', 'TICKETS:READ:ALL', 'tickets:read:all '],
     };
 
-    expect(listedFor(actor)).toEqual([]);
-    expect(allRows()).toHaveLength(5); // the rows are there; the actor just may not see them
+    expect(await listedFor(actor)).toEqual([]);
+    expect(await allRows()).toHaveLength(5); // the rows are there; the actor just may not see them
   });
 
-  it('follows the permission codes, not the name of the role', () => {
+  it('follows the permission codes, not the name of the role', async () => {
     const assignedOnly = {
       id: user.employee1 as string,
       permissions: [PERMISSIONS.TICKETS_READ_ASSIGNED],
     };
     const ownOnly = { id: user.employee1 as string, permissions: [PERMISSIONS.TICKETS_READ_OWN] };
 
-    expect(listedFor(assignedOnly)).toEqual(idsOf('guest2ToEmployee1', 'manager1ToEmployee1'));
-    expect(listedFor(ownOnly)).toEqual(idsOf('employee1Own'));
+    expect(await listedFor(assignedOnly)).toEqual(
+      idsOf('guest2ToEmployee1', 'manager1ToEmployee1'),
+    );
+    expect(await listedFor(ownOnly)).toEqual(idsOf('employee1Own'));
   });
 });
 
 describe('canReadTicket', () => {
-  it.each(READABLE)('lets %s read exactly the tickets they may list', (name, keys) => {
-    const readable = allRows()
+  it.each(READABLE)('lets %s read exactly the tickets they may list', async (name, keys) => {
+    const readable = (await allRows())
       .filter((ticket) => canReadTicket(actor(name), ticket))
       .map((ticket) => ticket.id)
       .sort();
@@ -168,18 +165,18 @@ describe('canReadTicket', () => {
   // If they ever disagree, a ticket would be hidden from a list but open by id, or the reverse.
   it.each(Object.keys(ACTOR_DEFS) as ActorName[])(
     'agrees with the SQL filter for %s on every ticket',
-    (name) => {
-      const byCode = allRows()
+    async (name) => {
+      const byCode = (await allRows())
         .filter((ticket) => canReadTicket(actor(name), ticket))
         .map((ticket) => ticket.id)
         .sort();
 
-      expect(byCode).toEqual(listedFor(actor(name)));
+      expect(byCode).toEqual(await listedFor(actor(name)));
     },
   );
 
-  it('denies an actor with no permission and one holding only an unknown code', () => {
-    const [ticket] = allRows();
+  it('denies an actor with no permission and one holding only an unknown code', async () => {
+    const [ticket] = await allRows();
     const nothing = { id: user.manager1 as string, permissions: [] };
     const unknown = { id: user.manager1 as string, permissions: ['tickets:read:everything'] };
 
@@ -214,8 +211,8 @@ describe('canUpdateStatus', () => {
     ['administrator', []],
   ];
 
-  it.each(UPDATABLE)('lets %s change the status of exactly these tickets', (name, keys) => {
-    const updatable = allRows()
+  it.each(UPDATABLE)('lets %s change the status of exactly these tickets', async (name, keys) => {
+    const updatable = (await allRows())
       .filter((ticket) => canUpdateStatus(actor(name), ticket))
       .map((ticket) => ticket.id)
       .sort();

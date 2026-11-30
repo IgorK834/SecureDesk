@@ -22,10 +22,10 @@ let ids: Record<string, string>;
 
 setUpSharedTestDb();
 
-beforeEach(() => {
+beforeEach(async () => {
   fakeClock.set(T0);
   fakeClock.install();
-  ids = seedWorld(db);
+  ids = await seedWorld(db);
   vi.spyOn(console, 'info').mockImplementation(() => undefined);
 });
 
@@ -34,21 +34,21 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-const asUser = (login?: string): ApiClient => {
+const asUser = async (login?: string): Promise<ApiClient> => {
   const client = createApiClient();
-  if (login) client.signIn(signInAs(db, ids[login] as string));
+  if (login) client.signIn(await signInAs(db, ids[login] as string));
   return client;
 };
 
-const failLogin = (loginNormalized: string, ipKey = '203.0.113.7') => {
-  const reservation = reserveCredentialAttempt(db, {
+const failLogin = async (loginNormalized: string, ipKey = '203.0.113.7') => {
+  const reservation = await reserveCredentialAttempt(db, {
     loginNormalized,
     ipKey,
     now: T0,
     maxAttempts: 5,
   });
   if (reservation.status !== 'reserved') throw new Error('expected reservation');
-  resolveAttempt(db, reservation.attemptId, 'FAILED', {
+  await resolveAttempt(db, reservation.attemptId, 'FAILED', {
     now: T0,
     maxAttempts: 5,
     requestId: `failure-${loginNormalized}`,
@@ -68,15 +68,13 @@ const clearIpBlock = (client: ApiClient, ipKey: string) =>
 describe('administrator account unlock', () => {
   it('SEC-38 shows and filters the lock, then clears its counter immediately and records the actor', async () => {
     const employeeId = ids.employee1 as string;
-    const loginNormalized = db
-      .select({ login: users.loginNormalized })
-      .from(users)
-      .where(eq(users.id, employeeId))
-      .get()?.login;
+    const loginNormalized = (
+      await db.select({ login: users.loginNormalized }).from(users).where(eq(users.id, employeeId))
+    )[0]?.login;
     if (!loginNormalized) throw new Error('seeded user missing');
-    for (let count = 0; count < 5; count++) failLogin(loginNormalized);
+    for (let count = 0; count < 5; count++) await failLogin(loginNormalized);
 
-    const locked = await listUsers(asUser('ADMIN'), '?status=locked&page=1&pageSize=20');
+    const locked = await listUsers(await asUser('ADMIN'), '?status=locked&page=1&pageSize=20');
     const lockedBody = (await locked.json()) as { items: { id: string; lockedUntil: string }[] };
     expect(lockedBody.items).toHaveLength(1);
     expect(lockedBody.items[0]).toMatchObject({
@@ -84,33 +82,36 @@ describe('administrator account unlock', () => {
       lockedUntil: '2030-01-01T00:15:00.000Z',
     });
 
-    const response = await unlock(asUser('ADMIN'), employeeId);
+    const response = await unlock(await asUser('ADMIN'), employeeId);
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ id: employeeId, lockedUntil: null });
     expect(
-      reserveCredentialAttempt(db, {
-        loginNormalized,
-        ipKey: '203.0.113.7',
-        now: T0,
-        maxAttempts: 5,
-      }).status,
+      (
+        await reserveCredentialAttempt(db, {
+          loginNormalized,
+          ipKey: '203.0.113.7',
+          now: T0,
+          maxAttempts: 5,
+        })
+      ).status,
     ).toBe('reserved');
 
-    const event = db
-      .select()
-      .from(securityEvents)
-      .where(eq(securityEvents.type, 'ACCOUNT_UNLOCKED_BY_ADMIN'))
-      .get();
+    const event = (
+      await db
+        .select()
+        .from(securityEvents)
+        .where(eq(securityEvents.type, 'ACCOUNT_UNLOCKED_BY_ADMIN'))
+    )[0];
     expect(event).toMatchObject({ userId: employeeId });
     expect(JSON.parse(event?.details ?? '{}')).toStrictEqual({ adminId: ids.ADMIN });
   });
 
   it('is idempotent and refuses every non-administrator role', async () => {
     const employeeId = ids.employee1 as string;
-    expect((await unlock(asUser('ADMIN'), employeeId)).status).toBe(200);
-    expect((await unlock(asUser('ADMIN'), employeeId)).status).toBe(200);
+    expect((await unlock(await asUser('ADMIN'), employeeId)).status).toBe(200);
+    expect((await unlock(await asUser('ADMIN'), employeeId)).status).toBe(200);
     for (const login of ['manager1', 'employee1', 'guest1']) {
-      expect((await unlock(asUser(login), employeeId)).status).toBe(403);
+      expect((await unlock(await asUser(login), employeeId)).status).toBe(403);
     }
   });
 });
@@ -118,10 +119,10 @@ describe('administrator account unlock', () => {
 describe('administrator address-block management', () => {
   it('lists a live block, clears it, and records the acting administrator', async () => {
     for (let count = 0; count < 20; count++) {
-      recordIpFailure(db, { ipKey: '203.0.113.7', kind: 'HONEYPOT', now: T0 });
+      await recordIpFailure(db, { ipKey: '203.0.113.7', kind: 'HONEYPOT', now: T0 });
     }
 
-    const listed = await listIpBlocks(asUser('ADMIN'));
+    const listed = await listIpBlocks(await asUser('ADMIN'));
     expect(listed.status).toBe(200);
     expect(await listed.json()).toStrictEqual({
       items: [
@@ -133,19 +134,20 @@ describe('administrator address-block management', () => {
       ],
     });
 
-    const cleared = await clearIpBlock(asUser('ADMIN'), '203.0.113.7');
+    const cleared = await clearIpBlock(await asUser('ADMIN'), '203.0.113.7');
     expect(cleared.status).toBe(204);
-    expect(await (await listIpBlocks(asUser('ADMIN'))).json()).toStrictEqual({ items: [] });
-    expect(db.select().from(loginAttempts).all().at(-1)).toMatchObject({
+    expect(await (await listIpBlocks(await asUser('ADMIN'))).json()).toStrictEqual({ items: [] });
+    expect((await db.select().from(loginAttempts)).at(-1)).toMatchObject({
       ipKey: '203.0.113.7',
       kind: 'MARKER',
       outcome: 'CLEARED',
     });
-    const event = db
-      .select()
-      .from(securityEvents)
-      .where(eq(securityEvents.type, 'IP_BLOCK_CLEARED_BY_ADMIN'))
-      .get();
+    const event = (
+      await db
+        .select()
+        .from(securityEvents)
+        .where(eq(securityEvents.type, 'IP_BLOCK_CLEARED_BY_ADMIN'))
+    )[0];
     expect(JSON.parse(event?.details ?? '{}')).toStrictEqual({
       adminId: ids.ADMIN,
       clearedIpKey: '203.0.113.7',
@@ -154,8 +156,8 @@ describe('administrator address-block management', () => {
 
   it('refuses read and clear to every non-administrator role', async () => {
     for (const login of ['manager1', 'employee1', 'guest1']) {
-      expect((await listIpBlocks(asUser(login))).status).toBe(403);
-      expect((await clearIpBlock(asUser(login), '203.0.113.7')).status).toBe(403);
+      expect((await listIpBlocks(await asUser(login))).status).toBe(403);
+      expect((await clearIpBlock(await asUser(login), '203.0.113.7')).status).toBe(403);
     }
   });
 });

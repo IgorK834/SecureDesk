@@ -1,8 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import {
-  lstatSync,
+  closeSync,
+  constants,
+  fstatSync,
   mkdirSync,
-  readFileSync,
+  openSync,
+  readSync,
   renameSync,
   rmSync,
   statSync,
@@ -52,16 +55,28 @@ export function auditAnchorPath(database: string): string | undefined {
   return filename;
 }
 
-function readAnchor(filename: string | undefined): AnchorRead {
+export function readAnchor(filename: string | undefined): AnchorRead {
   if (!filename) return { status: 'MISSING' };
-  const info = lstatSync(filename, { throwIfNoEntry: false });
-  if (!info) return { status: 'MISSING' };
-  if (!info.isFile() || info.size > 1024) return { status: 'INVALID' };
+  let fd: number;
   try {
-    const parsed = Anchor.safeParse(JSON.parse(readFileSync(filename, 'utf8')));
+    fd = openSync(filename, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT'
+      ? { status: 'MISSING' }
+      : { status: 'INVALID' };
+  }
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile() || info.size > 1024) return { status: 'INVALID' };
+    const buffer = Buffer.alloc(1025);
+    const length = readSync(fd, buffer, 0, buffer.length, 0);
+    if (length > 1024) return { status: 'INVALID' };
+    const parsed = Anchor.safeParse(JSON.parse(buffer.toString('utf8', 0, length)));
     return parsed.success ? { status: 'PRESENT', anchor: parsed.data } : { status: 'INVALID' };
   } catch {
     return { status: 'INVALID' };
+  } finally {
+    closeSync(fd);
   }
 }
 
@@ -92,35 +107,35 @@ function writeAnchor(filename: string, anchor: HeadAnchor): void {
   }
 }
 
-/** Called only after a successful outer commit. SQLite serializes updates across processes. */
-export function advanceAuditAnchor(db: AppDb): void {
-  if (db.$client.name === MEMORY_DB) return;
+/** Serializes anchor updates with other PostgreSQL writers after the audit commit. */
+export async function advanceAuditAnchor(db: AppDb): Promise<void> {
+  const filename = db.anchorFile;
+  if (!filename) return;
   try {
-    const filename = auditAnchorPath(db.$client.name)!;
-    db.$client
-      .transaction(() => {
-        const previous = readAnchor(filename);
-        if (previous.status === 'INVALID') throw new Error('Malformed audit anchor.');
-        if (previous.status === 'PRESENT') {
-          const saved = db
+    await db.transaction(async (tx) => {
+      const previous = readAnchor(filename);
+      if (previous.status === 'INVALID') throw new Error('Malformed audit anchor.');
+      if (previous.status === 'PRESENT') {
+        const saved = (
+          await tx
             .select({ hash: auditLog.entryHash })
             .from(auditLog)
             .where(eq(auditLog.seq, previous.anchor.seq))
-            .get();
-          // Preserve evidence when the database no longer agrees with the anchor.
-          if (saved?.hash !== previous.anchor.hash) throw new Error('Audit anchor mismatch.');
-        }
-        const head = db
+        )[0];
+        // Preserve evidence when the database no longer agrees with the anchor.
+        if (saved?.hash !== previous.anchor.hash) throw new Error('Audit anchor mismatch.');
+      }
+      const head = (
+        await tx
           .select({ seq: auditLog.seq, hash: auditLog.entryHash })
           .from(auditLog)
           .orderBy(desc(auditLog.seq))
           .limit(1)
-          .get();
-        if (head && (previous.status !== 'PRESENT' || head.seq > previous.anchor.seq)) {
-          writeAnchor(filename, { ...head, writtenAt: clock.now().toISOString() });
-        }
-      })
-      .immediate();
+      )[0];
+      if (head && (previous.status !== 'PRESENT' || head.seq > previous.anchor.seq)) {
+        writeAnchor(filename, { ...head, writtenAt: clock.now().toISOString() });
+      }
+    });
   } catch {
     // The database has already committed. A read can report a stale or missing anchor.
     logEvent('audit.anchor.write_failed', 'system');

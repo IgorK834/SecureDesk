@@ -14,9 +14,9 @@ export const POST = defineRoute({
   name: 'admin.honeytokens.test',
   auth: { stages: ['FULLY_AUTHENTICATED'], permission: PERMISSIONS.HONEYTOKENS_TEST },
   params: HoneytokenParams,
-  handler: ({ params, requestId, session }) =>
+  handler: async ({ params, requestId, session }) =>
     noStoreJson(
-      testHoneytoken(db, params.id, {
+      await testHoneytoken(db, params.id, {
         requestId,
         administratorId: session.user.id,
       }),

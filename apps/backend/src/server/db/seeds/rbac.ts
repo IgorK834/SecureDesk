@@ -18,13 +18,14 @@ import { permissions, rolePermissions, roles } from '../schema';
  * permission away from a role in the code also takes it away in the database on the next seed.
  * (Authorization reads the links on every request, so the removal takes effect immediately.)
  */
-export function seedRbac(tx: AppTransaction): void {
-  tx.insert(roles)
+export async function seedRbac(tx: AppTransaction): Promise<void> {
+  await tx
+    .insert(roles)
     .values(ROLE_DEFINITIONS.map(({ id, name, description }) => ({ id, name, description })))
-    .onConflictDoNothing()
-    .run();
+    .onConflictDoNothing();
 
-  tx.insert(permissions)
+  await tx
+    .insert(permissions)
     .values(
       Object.values(PERMISSIONS).map((code) => ({
         id: code,
@@ -32,24 +33,23 @@ export function seedRbac(tx: AppTransaction): void {
         description: PERMISSION_DESCRIPTIONS[code],
       })),
     )
-    .onConflictDoNothing()
-    .run();
+    .onConflictDoNothing();
 
   const links = Object.entries(ROLE_PERMISSIONS).flatMap(([roleId, codes]) =>
     codes.map((code) => ({ roleId, permissionId: code })),
   );
-  tx.insert(rolePermissions).values(links).onConflictDoNothing().run();
+  await tx.insert(rolePermissions).values(links).onConflictDoNothing();
 
   const granted = new Set(links.map(({ roleId, permissionId }) => `${roleId}|${permissionId}`));
-  for (const link of tx.select().from(rolePermissions).all()) {
+  for (const link of await tx.select().from(rolePermissions)) {
     if (granted.has(`${link.roleId}|${link.permissionId}`)) continue;
-    tx.delete(rolePermissions)
+    await tx
+      .delete(rolePermissions)
       .where(
         and(
           eq(rolePermissions.roleId, link.roleId),
           eq(rolePermissions.permissionId, link.permissionId),
         ),
-      )
-      .run();
+      );
   }
 }

@@ -10,5 +10,5 @@ export const dynamic = 'force-dynamic';
 export const GET = defineRoute({
   name: 'admin.audit_log.integrity',
   auth: { stages: ['FULLY_AUTHENTICATED'], permission: PERMISSIONS.AUDIT_LOG_READ },
-  handler: () => noStoreJson(latestAuditVerification(db)),
+  handler: async () => noStoreJson(await latestAuditVerification(db)),
 });

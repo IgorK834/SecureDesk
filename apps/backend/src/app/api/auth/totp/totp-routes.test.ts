@@ -25,11 +25,11 @@ const NOW = new Date('2030-01-01T00:00:05.000Z');
 const fakeClock = new FakeClock(NOW);
 setUpSharedTestDb();
 
-beforeEach(() => {
+beforeEach(async () => {
   fakeClock.set(NOW);
   fakeClock.install();
   resetTotpRateLimiterForTests();
-  db.transaction((tx) => seedRbac(tx));
+  await db.transaction(async (tx) => await seedRbac(tx));
   vi.spyOn(console, 'info').mockImplementation(() => undefined);
 });
 
@@ -39,8 +39,8 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-const sessionFor = (userId: string, stage: 'FULLY_AUTHENTICATED' | 'TOTP_CHALLENGE') => {
-  const created = createSession(db, userId, stage);
+const sessionFor = async (userId: string, stage: 'FULLY_AUTHENTICATED' | 'TOTP_CHALLENGE') => {
+  const created = await createSession(db, userId, stage);
   return { token: created.token, csrfToken: csrfTokenForSession(created.session.id) };
 };
 
@@ -50,8 +50,8 @@ const codeFor = (secret: string) =>
 
 describe('TOTP API enrollment, challenge and disable', () => {
   it('enables TOTP and makes the next password-authenticated session complete a second factor', async () => {
-    const userId = insertUser(db, { login: 'employee1' });
-    const client = createApiClient().signIn(sessionFor(userId, 'FULLY_AUTHENTICATED'));
+    const userId = await insertUser(db, { login: 'employee1' });
+    const client = createApiClient().signIn(await sessionFor(userId, 'FULLY_AUTHENTICATED'));
 
     const enrollment = await client.post(enrollRoute, '/api/auth/totp/enroll', { json: {} });
     expect(enrollment.status).toBe(200);
@@ -63,7 +63,7 @@ describe('TOTP API enrollment, challenge and disable', () => {
     expect(confirm.status).toBe(204);
 
     fakeClock.advance(30_000);
-    const restricted = createApiClient().signIn(sessionFor(userId, 'TOTP_CHALLENGE'));
+    const restricted = createApiClient().signIn(await sessionFor(userId, 'TOTP_CHALLENGE'));
     const protectedResponse = await restricted.get(usersRoute, '/api/admin/users');
     expect(protectedResponse.status).toBe(403);
     expect(await protectedResponse.json()).toMatchObject({ error: { code: 'AUTH_TOTP_REQUIRED' } });
@@ -77,8 +77,8 @@ describe('TOTP API enrollment, challenge and disable', () => {
   });
 
   it('refuses a wrong code and does not echo the secret after enrollment', async () => {
-    const userId = insertUser(db, { login: 'employee1' });
-    const client = createApiClient().signIn(sessionFor(userId, 'FULLY_AUTHENTICATED'));
+    const userId = await insertUser(db, { login: 'employee1' });
+    const client = createApiClient().signIn(await sessionFor(userId, 'FULLY_AUTHENTICATED'));
     const response = await client.post(enrollRoute, '/api/auth/totp/enroll', { json: {} });
     const body = (await response.json()) as { otpauthUri: string };
     const secret = secretFrom(body.otpauthUri);
@@ -88,18 +88,18 @@ describe('TOTP API enrollment, challenge and disable', () => {
     });
     expect(wrong.status).toBe(400);
     expect(await wrong.text()).not.toContain(secret);
-    expect(JSON.stringify(db.select().from(users).where(eq(users.id, userId)).get())).not.toContain(
-      secret,
-    );
+    expect(
+      JSON.stringify((await db.select().from(users).where(eq(users.id, userId)))[0]),
+    ).not.toContain(secret);
   });
 
   it('requires both the current password and a fresh code to disable TOTP', async () => {
     const password = 'A compliant password 123!';
-    const userId = insertUser(db, {
+    const userId = await insertUser(db, {
       login: 'employee1',
       passwordHash: await hashPassword(password),
     });
-    const client = createApiClient().signIn(sessionFor(userId, 'FULLY_AUTHENTICATED'));
+    const client = createApiClient().signIn(await sessionFor(userId, 'FULLY_AUTHENTICATED'));
     const enrollment = await client.post(enrollRoute, '/api/auth/totp/enroll', { json: {} });
     const secret = secretFrom(((await enrollment.json()) as { otpauthUri: string }).otpauthUri);
     await client.post(confirmRoute, '/api/auth/totp/verify-enrollment', {
@@ -111,35 +111,39 @@ describe('TOTP API enrollment, challenge and disable', () => {
       json: { currentPassword: 'wrong password', code: await codeFor(secret) },
     });
     expect(wrong.status).toBe(400);
-    expect(db.select().from(users).where(eq(users.id, userId)).get()?.totpEnabledAt).not.toBeNull();
+    expect(
+      (await db.select().from(users).where(eq(users.id, userId)))[0]?.totpEnabledAt,
+    ).not.toBeNull();
 
     const disabled = await client.post(disableRoute, '/api/auth/totp/disable', {
       json: { currentPassword: password, code: await codeFor(secret) },
     });
     expect(disabled.status).toBe(204);
-    expect(db.select().from(users).where(eq(users.id, userId)).get()?.totpEnabledAt).toBeNull();
+    expect(
+      (await db.select().from(users).where(eq(users.id, userId)))[0]?.totpEnabledAt,
+    ).toBeNull();
   });
 });
 
 describe('administrator TOTP recovery', () => {
   it('clears the encrypted secret and revokes the target session', async () => {
-    const adminId = insertUser(db, { login: 'ADMIN', roleId: ROLES.ADMINISTRATOR });
-    const targetId = insertUser(db, { login: 'employee1' });
-    const target = createApiClient().signIn(sessionFor(targetId, 'FULLY_AUTHENTICATED'));
+    const adminId = await insertUser(db, { login: 'ADMIN', roleId: ROLES.ADMINISTRATOR });
+    const targetId = await insertUser(db, { login: 'employee1' });
+    const target = createApiClient().signIn(await sessionFor(targetId, 'FULLY_AUTHENTICATED'));
     const enrollment = await target.post(enrollRoute, '/api/auth/totp/enroll', { json: {} });
     const secret = secretFrom(((await enrollment.json()) as { otpauthUri: string }).otpauthUri);
     await target.post(confirmRoute, '/api/auth/totp/verify-enrollment', {
       json: { code: await codeFor(secret) },
     });
 
-    const admin = createApiClient().signIn(sessionFor(adminId, 'FULLY_AUTHENTICATED'));
+    const admin = createApiClient().signIn(await sessionFor(adminId, 'FULLY_AUTHENTICATED'));
     const response = await admin.post(resetTotpRoute, `/api/admin/users/${targetId}/reset-totp`, {
       params: { id: targetId },
       json: {},
     });
 
     expect(response.status).toBe(204);
-    expect(db.select().from(users).where(eq(users.id, targetId)).get()).toMatchObject({
+    expect((await db.select().from(users).where(eq(users.id, targetId)))[0]).toMatchObject({
       totpSecretEncrypted: null,
       totpEnabledAt: null,
       totpLastUsedStep: null,

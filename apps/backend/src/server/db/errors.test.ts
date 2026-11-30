@@ -1,7 +1,7 @@
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { openConnection } from './connection';
+import { openLegacySqliteConnection as openConnection } from './migrate';
 import { ConflictError, ReferenceError, mapDbError } from './errors';
 import { children, parents } from './__fixtures__/schema';
 

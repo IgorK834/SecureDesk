@@ -27,9 +27,9 @@ const FAULT = new Error('injected failure before commit');
 let db: AppDb;
 let userId: string;
 
-beforeEach(() => {
-  db = createMigratedDb();
-  userId = insertUser(db, {
+beforeEach(async () => {
+  db = await createMigratedDb();
+  userId = await insertUser(db, {
     login: 'employee1',
     passwordHash: 'old-hash',
     mustChangePassword: false,
@@ -40,69 +40,72 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-const account = () => db.select().from(users).where(eq(users.id, userId)).get();
-const isSignedIn = (token: string) => resolveSession(db, token) !== null;
-const openSession = () => createSession(db, userId, 'FULLY_AUTHENTICATED').token;
+const account = async (reader: Pick<AppDb, 'select'> = db) =>
+  (await reader.select().from(users).where(eq(users.id, userId)))[0];
+const isSignedIn = async (token: string) => (await resolveSession(db, token)) !== null;
+const openSession = async () => (await createSession(db, userId, 'FULLY_AUTHENTICATED')).token;
 
 /** Makes the next session revocation fail, and records what the transaction had written by then. */
-function failRevocation<T>(look: () => T): { seen: () => T | undefined } {
+function failRevocation<T>(look: (tx: Pick<AppDb, 'select'>) => T | Promise<T>): {
+  seen: () => T | undefined;
+} {
   let seen: T | undefined;
-  vi.mocked(revokeAllForUser).mockImplementationOnce(() => {
-    seen = look();
+  vi.mocked(revokeAllForUser).mockImplementationOnce(async (tx) => {
+    seen = await look(tx);
     throw FAULT;
   });
   return { seen: () => seen };
 }
 
 describe('blockUser: all or nothing', () => {
-  it('leaves the account unblocked and every session alive when ending the sessions fails', () => {
-    const tokens = [openSession(), openSession()];
-    const fault = failRevocation(() => account()?.isBlocked);
+  it('leaves the account unblocked and every session alive when ending the sessions fails', async () => {
+    const tokens = [await openSession(), await openSession()];
+    const fault = failRevocation(async (tx) => (await account(tx))?.isBlocked);
 
-    expect(() => blockUser(db, userId)).toThrow(FAULT);
+    await expect((async () => await blockUser(db, userId))()).rejects.toThrow(FAULT);
 
     expect(fault.seen()).toBe(true); // the write really was done when the fault hit
-    expect(account()?.isBlocked).toBe(false);
-    expect(tokens.map(isSignedIn)).toStrictEqual([true, true]);
+    expect((await account())?.isBlocked).toBe(false);
+    expect(await Promise.all(tokens.map(isSignedIn))).toStrictEqual([true, true]);
   });
 
-  it('is not a sticky failure: the same call works afterwards', () => {
-    const token = openSession();
+  it('is not a sticky failure: the same call works afterwards', async () => {
+    const token = await openSession();
     failRevocation(() => undefined);
-    expect(() => blockUser(db, userId)).toThrow(FAULT);
+    await expect((async () => await blockUser(db, userId))()).rejects.toThrow(FAULT);
 
-    blockUser(db, userId);
+    await blockUser(db, userId);
 
-    expect(account()?.isBlocked).toBe(true);
-    expect(isSignedIn(token)).toBe(false);
+    expect((await account())?.isBlocked).toBe(true);
+    expect(await isSignedIn(token)).toBe(false);
   });
 });
 
 describe('unblockUser: all or nothing', () => {
-  it('leaves the account blocked when reading it back fails', () => {
-    db.update(users).set({ isBlocked: true }).where(eq(users.id, userId)).run();
+  it('leaves the account blocked when reading it back fails', async () => {
+    await db.update(users).set({ isBlocked: true }).where(eq(users.id, userId));
     let seen: boolean | undefined;
-    vi.mocked(getUser).mockImplementationOnce(() => {
-      seen = account()?.isBlocked;
+    vi.mocked(getUser).mockImplementationOnce(async (tx) => {
+      seen = (await account(tx))?.isBlocked;
       throw FAULT;
     });
 
-    expect(() => unblockUser(db, userId)).toThrow(FAULT);
+    await expect((async () => await unblockUser(db, userId))()).rejects.toThrow(FAULT);
 
     expect(seen).toBe(false); // the write really was done when the fault hit
-    expect(account()?.isBlocked).toBe(true);
+    expect((await account())?.isBlocked).toBe(true);
   });
 });
 
 describe('softDeleteUser: all or nothing', () => {
-  it('keeps the account and every session when ending the sessions fails', () => {
-    const tokens = [openSession(), openSession()];
-    const fault = failRevocation(() => account()?.deletedAt !== null);
+  it('keeps the account and every session when ending the sessions fails', async () => {
+    const tokens = [await openSession(), await openSession()];
+    const fault = failRevocation(async (tx) => (await account(tx))?.deletedAt !== null);
 
-    expect(() => softDeleteUser(db, userId)).toThrow(FAULT);
+    await expect((async () => await softDeleteUser(db, userId))()).rejects.toThrow(FAULT);
 
     expect(fault.seen()).toBe(true); // the write really was done when the fault hit
-    expect(account()?.deletedAt).toBeNull();
-    expect(tokens.map(isSignedIn)).toStrictEqual([true, true]);
+    expect((await account())?.deletedAt).toBeNull();
+    expect(await Promise.all(tokens.map(isSignedIn))).toStrictEqual([true, true]);
   });
 });

@@ -1,0 +1,73 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-backend
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: backend
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/component: backend
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: migrate-and-seed
+          image: {{ .Values.images.dbTools | quote }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          command: [sh, -ec, 'npm run db:migrate && NODE_ENV=production npm run db:seed']
+          envFrom:
+            - configMapRef:
+                name: {{ .Release.Name }}-config
+            - secretRef:
+                name: {{ required "existingMigratorSecret is required" .Values.existingMigratorSecret }}
+          securityContext:
+            {{- include "securedesk.securityContext" . | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: credentials
+              mountPath: /app/apps/backend/.local
+            - name: tmp
+              mountPath: /tmp
+      containers:
+        - name: backend
+          image: {{ .Values.images.backend | quote }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          securityContext:
+            {{- include "securedesk.securityContext" . | nindent 12 }}
+          envFrom:
+            {{- include "securedesk.appEnv" . | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: 3000
+          readinessProbe:
+            httpGet: { path: /api/health, port: http }
+          livenessProbe:
+            httpGet: { path: /api/health, port: http }
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ .Release.Name }}-data
+        - name: credentials
+          persistentVolumeClaim:
+            claimName: {{ .Release.Name }}-credentials
+        - name: tmp
+          emptyDir: {}

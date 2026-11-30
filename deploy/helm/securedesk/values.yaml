@@ -1,0 +1,22 @@
+images:
+  backend: ghcr.io/igork834/securedesk-backend:v0.2.0
+  frontend: ghcr.io/igork834/securedesk-frontend:v0.2.0
+  dbTools: ghcr.io/igork834/securedesk-db-tools:v0.2.0
+  pullPolicy: IfNotPresent
+existingSecret: securedesk-app
+existingMigratorSecret: securedesk-migrator
+externalPostgresCidr: ''
+appOrigin: https://securedesk.example.invalid
+cookieSecure: true
+storage:
+  size: 1Gi
+  credentialsSize: 64Mi
+ingress:
+  enabled: false
+  className: ''
+  host: securedesk.example.invalid
+  tlsSecret: ''
+postgresql:
+  enabled: true
+redis:
+  enabled: false

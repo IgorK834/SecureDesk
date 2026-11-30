@@ -16,7 +16,7 @@ export const GET = defineRoute({
   name: 'admin.users.get',
   auth: { stages: ['FULLY_AUTHENTICATED'], permission: PERMISSIONS.USERS_READ },
   params: UserParams,
-  handler: ({ params }) => noStoreJson(getUser(db, params.id)),
+  handler: async ({ params }) => noStoreJson(await getUser(db, params.id)),
 });
 
 /**
@@ -30,7 +30,8 @@ export const PATCH = defineRoute({
   auth: { stages: ['FULLY_AUTHENTICATED'], permission: PERMISSIONS.USERS_UPDATE },
   params: UserParams,
   body: UpdateUserBody,
-  handler: ({ params, body, audit }) => noStoreJson(updateUser(db, params.id, body, audit)),
+  handler: async ({ params, body, audit }) =>
+    noStoreJson(await updateUser(db, params.id, body, audit)),
 });
 
 /**
@@ -41,8 +42,8 @@ export const DELETE = defineRoute({
   name: 'admin.users.delete',
   auth: { stages: ['FULLY_AUTHENTICATED'], permission: PERMISSIONS.USERS_DELETE },
   params: UserParams,
-  handler: ({ params, audit }) => {
-    softDeleteUser(db, params.id, audit);
+  handler: async ({ params, audit }) => {
+    await softDeleteUser(db, params.id, audit);
     return new NextResponse(null, { status: 204, headers: { 'Cache-Control': 'no-store' } });
   },
 });

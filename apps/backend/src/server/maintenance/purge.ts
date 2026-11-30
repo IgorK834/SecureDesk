@@ -30,36 +30,42 @@ export interface PurgeResult {
  *    `CRITICAL` event, which stays until it is twice that old. Nobody has looked at it yet, and
  *    a honeytoken hit that expires unread did its job for no one.
  */
-export function purgeExpired(db: AppDb, now: Date = clock.now()): PurgeResult {
+export async function purgeExpired(db: AppDb, now: Date = clock.now()): Promise<PurgeResult> {
   const at = now.getTime();
-  const horizonMs = readSecuritySettings(db).securityEventRetentionDays * DAY_MS;
+  const horizonMs = (await readSecuritySettings(db)).securityEventRetentionDays * DAY_MS;
 
-  return db.transaction((tx) => {
+  return await db.transaction(async (tx) => {
     const result = {
-      loginAttempts: tx
-        .delete(loginAttempts)
-        .where(lt(loginAttempts.occurredAt, new Date(at - LOGIN_ATTEMPT_RETENTION_MS)))
-        .run().changes,
-      captchaChallenges: tx
-        .delete(captchaChallenges)
-        .where(lt(captchaChallenges.createdAt, new Date(at - CAPTCHA_CHALLENGE_RETENTION_MS)))
-        .run().changes,
-      securityEvents: tx
-        .delete(securityEvents)
-        .where(
-          and(
-            lt(securityEvents.occurredAt, new Date(at - horizonMs)),
-            or(
-              ne(securityEvents.severity, 'CRITICAL'),
-              isNotNull(securityEvents.acknowledgedAt),
-              lt(securityEvents.occurredAt, new Date(at - 2 * horizonMs)),
-            ),
-          ),
-        )
-        .run().changes,
+      loginAttempts:
+        (
+          await tx
+            .delete(loginAttempts)
+            .where(lt(loginAttempts.occurredAt, new Date(at - LOGIN_ATTEMPT_RETENTION_MS)))
+        ).rowCount ?? 0,
+      captchaChallenges:
+        (
+          await tx
+            .delete(captchaChallenges)
+            .where(lt(captchaChallenges.createdAt, new Date(at - CAPTCHA_CHALLENGE_RETENTION_MS)))
+        ).rowCount ?? 0,
+      securityEvents:
+        (
+          await tx
+            .delete(securityEvents)
+            .where(
+              and(
+                lt(securityEvents.occurredAt, new Date(at - horizonMs)),
+                or(
+                  ne(securityEvents.severity, 'CRITICAL'),
+                  isNotNull(securityEvents.acknowledgedAt),
+                  lt(securityEvents.occurredAt, new Date(at - 2 * horizonMs)),
+                ),
+              ),
+            )
+        ).rowCount ?? 0,
     };
     if (Object.values(result).some((count) => count > 0)) {
-      systemAudit().record(tx, {
+      await systemAudit().record(tx, {
         action: 'RETENTION_PURGED',
         outcome: 'SUCCESS',
         details: {
@@ -83,13 +89,13 @@ const lastRun = new WeakMap<AppDb, number>();
  * housekeeping run must not fail the request that happened to trigger it. Returns `undefined`
  * when it did not run.
  */
-export function purgeIfDue(db: AppDb): PurgeResult | undefined {
+export async function purgeIfDue(db: AppDb): Promise<PurgeResult | undefined> {
   const now = clock.now();
   const previous = lastRun.get(db);
   if (previous !== undefined && now.getTime() - previous < PURGE_INTERVAL_MS) return undefined;
   lastRun.set(db, now.getTime());
   try {
-    return purgeExpired(db, now);
+    return await purgeExpired(db, now);
   } catch {
     return undefined;
   }

@@ -8,6 +8,7 @@ version; this is the full one.
 - **Node.js 24**, pinned in `.nvmrc` (`nvm use` picks it up). Newer Node versions print an
   `EBADENGINE` warning that can be ignored.
 - **npm** (ships with Node).
+- **Docker** with Compose, for the local PostgreSQL service and test databases.
 - `openssl`, to generate secrets, and a POSIX shell (macOS, Linux, WSL).
 - Internet access for the **first-login password change**: it renders the Cloudflare Turnstile widget
   (the Cloudflare _test_ keys from `.env.example` work locally). Everything else runs offline.
@@ -21,33 +22,29 @@ cp .env.example .env
 ```
 
 `.env` is git-ignored; only `.env.example` (placeholders) is tracked. Replace the four placeholder
-secrets with independent random values, and disable the end-to-end database variable:
+secrets with independent random values:
 
 ```bash
 for key in CSRF_SECRET TOTP_ENCRYPTION_KEY CAPTCHA_HMAC_SECRET AUDIT_SUBJECT_PEPPER; do
   sed -i.bak "s|^$key=.*|$key=$(openssl rand -base64 32)|" .env
 done
-sed -i.bak 's|^E2E_DATABASE_PATH=|# E2E_DATABASE_PATH=|' .env && rm -f .env.bak
+rm -f .env.bak
 ```
 
-> **Why the last line:** when `E2E_DATABASE_PATH` is set it takes precedence over `DATABASE_PATH`, so
-> without commenting it out the app, migrations and seed would all use the Playwright test database
-> (`securedesk.e2e.sqlite`), which `npx playwright test` resets. With it commented out they use
-> `apps/backend/data/securedesk.dev.sqlite`.
-
-The backend reads this single root `.env` (Next.js through `next.config.ts`, the `db:*` scripts through
-`--env-file-if-exists`). Relative paths such as `DATABASE_PATH` resolve from `apps/backend`.
+Create `.env.postgres` using the [PostgreSQL runbook](migration-sqlite-to-postgres.md#prepare-the-target)
+and copy the `DATABASE_URL` application setting into `.env`. The migrator and bootstrap passwords
+stay in `.env.postgres`.
 
 ## 2. Migrate and seed
 
 ```bash
+npm run db:up
 npm run db:migrate
 npm run db:seed
 ```
 
 The seed creates the roles and permissions, the settings row, `ADMIN`, six demonstration accounts
-(`manager1`, `manager2`, `employee1`, `employee2`, `guest1`, `guest2`) and five demo tickets. A final
-`audit.verification.schedule_failed` log line after seeding is harmless.
+(`manager1`, `manager2`, `employee1`, `employee2`, `guest1`, `guest2`) and five demo tickets.
 
 ## 3. Get the initial login
 
@@ -116,17 +113,16 @@ npm run format:check      # or: npm run format
 ```bash
 npm test                  # vitest run --coverage
 npx playwright install chromium   # once per machine
-npx playwright test               # real browser, isolated E2E database, includes @slow
+npm run test:e2e                  # real browser, isolated E2E database, includes @slow
 npm run test:e2e:module2           # seven Module 2 journeys, zero retries
 npm run test:e2e:module3           # Module 3 journeys, zero retries, fresh temporary database
 npm run check:image-locations      # repository images must live under docs/report-evidence/
 ```
 
 Coverage uses V8 and **fails the run below 80%** for lines, statements, functions and branches (`vitest.config.ts`).
-Playwright resets only `data/securedesk.e2e.sqlite`, migrates and seeds it, and stores generated
-test credentials in the git-ignored `tests/e2e/.credentials.json`. The `@slow` inactivity case
-takes about 65 seconds. Browser evidence is reproduced under `report-evidence/`; no development
-database or committed credential is used.
+Vitest and Playwright run a disposable PostgreSQL container bound to loopback. Playwright seeds
+its own database and writes generated test credentials to the ignored `tests/e2e/.credentials.json`
+or the supplied `SECUREDESK_E2E_DIR`. Browser evidence is reproduced under `docs/report-evidence/`.
 
 The Module 2 release check is three consecutive `npm run test:e2e:module2` runs. It regenerates the
 eight files in `report-evidence/module-2/`. The browser serves a local Turnstile widget script,
@@ -135,16 +131,15 @@ the isolated E2E process only.
 
 ## Database
 
-SQLite via Drizzle ORM. The schema is only ever changed through versioned migrations, never by hand.
+The API uses PostgreSQL through Drizzle ORM. Start the local PostgreSQL service with
+`npm run db:up` after creating `.env.postgres` as described in the
+[PostgreSQL import runbook](migration-sqlite-to-postgres.md#prepare-the-target). Put only
+`DATABASE_URL` from that file in the root `.env` for the development API.
 
 ```bash
-npm run db:migrate        # apply pending migrations to the dev database (creates the file)
-npm run db:migrate:test   # same for the test database
-npm run db:generate       # create a new migration after editing the schema
-npm run db:reset:dev      # delete the dev database file (and -wal/-shm), then re-run db:migrate
-npm run db:reset:test     # same for the test database, then re-run db:migrate:test
+npm run db:migrate        # apply the checked-in PostgreSQL migrations
+npm run db:generate       # generate a PostgreSQL schema draft in the ignored .local directory
 npm run db:seed           # seed roles, permissions, settings, ADMIN and six test users (idempotent)
-npm run db:seed:test      # same, against the test database (no passwords are written to disk)
 ```
 
 `db:seed` generates a fresh random temporary password for each account it creates and writes them,
@@ -152,9 +147,7 @@ owner-readable only, to `apps/backend/.local/initial-credentials.txt` (git-ignor
 shows the file path, never the passwords. Every seeded account must change its password at first
 login. See [Seeding](database-schema.md#seeding).
 
-`db:migrate:test` and `db:seed:test` set `NODE_ENV` inline, so they need a POSIX shell (macOS,
-Linux, WSL). The database files live in the git-ignored `apps/backend/data/` directory. Details
-and rules: [database-schema.md](database-schema.md).
+The migration and seed commands use `DATABASE_MIGRATOR_URL` from `.env.postgres`.
 
 ## Password hashing
 
@@ -179,3 +172,24 @@ scripts/         CLI tools: bot simulator, report builder, CI-style checks, issu
 tests/           cross-app unit, integration and Playwright tests
 observability/   Loki and Grafana provisioning for the optional audit log shipping
 ```
+
+## Container demo
+
+Run `docker compose up --build` and open `http://localhost:8080`. The port is bound to loopback.
+Compose applies migrations and seeds demo accounts and tickets before the backend starts. To read
+the generated development passwords, use `docker compose run --rm --no-deps --entrypoint cat seed
+apps/backend/.local/initial-credentials.txt` in a private terminal. The credential file is mounted
+only by the seed service and has mode 0600.
+
+The backend, frontend and database tools run as non-root with read-only root filesystems and no
+Linux capabilities. The ARM64 backend image measured 392 MB with `docker image inspect`. Local
+development secrets are generated into separate volumes for the bootstrap, migrator and application
+roles. Supply your own application overrides in an
+untracked `.env.compose` when needed. The Docker build excludes environment files and local data.
+
+The demo creates a dedicated PostgreSQL data volume. To preserve existing SQLite data, follow the
+[PostgreSQL import runbook](migration-sqlite-to-postgres.md) before starting the API against the
+imported database.
+
+The optional `observability`, `idp`, `mail` and `av` profiles start Loki and Grafana, Keycloak,
+Mailpit and ClamAV respectively. The `database` profile starts Redis alongside the default stack.

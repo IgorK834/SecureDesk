@@ -11,8 +11,8 @@ import { GET } from './route';
 
 setUpSharedTestDb();
 
-beforeEach(() => {
-  db.transaction((tx) => seedHoneytokens(tx));
+beforeEach(async () => {
+  await db.transaction(async (tx) => await seedHoneytokens(tx));
   clearAlertDispatchers();
   vi.spyOn(console, 'info').mockImplementation(() => undefined);
   vi.stubEnv('NODE_ENV', 'test');
@@ -79,7 +79,7 @@ describe('GET /api/backup/config decoy', () => {
       /backup_admin|203\.0\.113\.77|attacker-agent|private material|must-never-leak|decoy-ssss/,
     );
 
-    const events = db.select().from(securityEvents).all();
+    const events = await db.select().from(securityEvents);
     expect(events).toHaveLength(1);
     expect(events[0]).toMatchObject({
       type: 'DECOY_RESOURCE_ACCESSED',
@@ -93,7 +93,7 @@ describe('GET /api/backup/config decoy', () => {
       resource: '/api/backup/config',
     });
     expect(
-      db.select().from(honeytokens).where(eq(honeytokens.id, AWS_DECOY_ID)).get(),
+      (await db.select().from(honeytokens).where(eq(honeytokens.id, AWS_DECOY_ID)))[0],
     ).toMatchObject({ triggerCount: 2 });
   });
 
@@ -109,7 +109,7 @@ describe('GET /api/backup/config decoy', () => {
       aws_secret_access_key: 'DECOY_CREDENTIAL_NOT_CONFIGURED',
     });
     expect(JSON.stringify(body)).not.toMatch(/undefined|null|\$argon|password_hash/i);
-    expect(db.select().from(securityEvents).all()).toMatchObject([
+    expect(await db.select().from(securityEvents)).toMatchObject([
       { type: 'DECOY_RESOURCE_ACCESSED', alertStatus: 'SUPPRESSED' },
     ]);
   });

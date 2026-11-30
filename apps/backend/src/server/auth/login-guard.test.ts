@@ -30,7 +30,7 @@ describe('login guard pipeline', () => {
 
     await expect(
       runLoginGuard(context, {
-        db: createMigratedDb(),
+        db: await createMigratedDb(),
         audit,
         maxAttempts: 5,
         ipFailedAttemptLimit: 20,
@@ -53,7 +53,7 @@ describe('login guard pipeline', () => {
     const accountLockRun = vi.spyOn(accountLock, 'run');
 
     const result = await runLoginGuard(context, {
-      db: createMigratedDb(),
+      db: await createMigratedDb(),
       audit,
       maxAttempts: 5,
       ipFailedAttemptLimit: 20,

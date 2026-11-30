@@ -15,8 +15,8 @@ export const POST = defineRoute({
   csrf: 'webhook',
   authenticateWebhook: authenticateCanaryWebhook,
   body: CanaryWebhookBody,
-  handler: ({ body, requestId }) => {
-    receiveCanaryWebhook(db, body, requestId);
+  handler: async ({ body, requestId }) => {
+    await receiveCanaryWebhook(db, body, requestId);
     return new Response(null, { status: 204, headers: { 'Cache-Control': 'no-store' } });
   },
 });

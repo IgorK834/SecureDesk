@@ -51,11 +51,9 @@ export interface PreparedUser {
  */
 export async function prepareNewUsers(db: AppDb): Promise<PreparedUser[]> {
   const existing = new Set(
-    db
-      .select({ loginNormalized: users.loginNormalized })
-      .from(users)
-      .all()
-      .map((row) => row.loginNormalized),
+    (await db.select({ loginNormalized: users.loginNormalized }).from(users)).map(
+      (row) => row.loginNormalized,
+    ),
   );
 
   const prepared: PreparedUser[] = [];
@@ -77,13 +75,16 @@ export async function prepareNewUsers(db: AppDb): Promise<PreparedUser[]> {
  * 12-hour temporary-password lifetime. ADMIN's expiry stays NULL: no other administrator can
  * reset it, so letting it lapse would lock the system out (see docs/database-schema.md).
  */
-export function insertUsers(tx: AppTransaction, prepared: PreparedUser[]): PreparedUser[] {
+export async function insertUsers(
+  tx: AppTransaction,
+  prepared: PreparedUser[],
+): Promise<PreparedUser[]> {
   const now = clock.now();
   const created: PreparedUser[] = [];
 
   for (const entry of prepared) {
     const { user, passwordHash, expiresAt } = entry;
-    const inserted = tx
+    const inserted = await tx
       .insert(users)
       .values({
         login: user.login,
@@ -98,8 +99,7 @@ export function insertUsers(tx: AppTransaction, prepared: PreparedUser[]): Prepa
         updatedAt: now,
       })
       .onConflictDoNothing()
-      .returning({ id: users.id })
-      .all();
+      .returning({ id: users.id });
 
     if (inserted.length > 0) created.push(entry);
   }

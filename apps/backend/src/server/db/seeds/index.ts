@@ -44,13 +44,13 @@ export async function seedDatabase(
   const prepared = await prepareNewUsers(db);
   const audit = systemAudit();
 
-  const { createdUsers, ticketsCreated } = db.transaction((tx) => {
-    seedRbac(tx);
-    seedSecuritySettings(tx);
-    seedHoneytokens(tx);
-    const createdUsers = insertUsers(tx, prepared);
-    const ticketsCreated = demoTickets ? seedTickets(tx) : 0;
-    audit.record(tx, {
+  const { createdUsers, ticketsCreated } = await db.transaction(async (tx) => {
+    await seedRbac(tx);
+    await seedSecuritySettings(tx);
+    await seedHoneytokens(tx);
+    const createdUsers = await insertUsers(tx, prepared);
+    const ticketsCreated = demoTickets ? await seedTickets(tx) : 0;
+    await audit.record(tx, {
       action: 'DATABASE_SEEDED',
       outcome: 'SUCCESS',
       details: { accountsCreated: createdUsers.length, ticketsCreated },

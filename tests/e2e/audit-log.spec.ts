@@ -60,7 +60,7 @@ test('SEC-79 SEC-80 generates, filters and downloads authentication and administ
   await captureText(
     browser,
     'SQLite audit log · latest entries',
-    auditTableFragment(),
+    await auditTableFragment(),
     testInfo.outputPath('m3-02-audit-table-fragment.png'),
   );
 

@@ -72,21 +72,22 @@ describe('audit event catalogue', () => {
     ).toThrow('schema');
   });
 
-  it('does not store a row if its details contain a password key', () => {
-    const db = createMigratedDb();
+  it('does not store a row if its details contain a password key', async () => {
+    const db = await createMigratedDb();
     try {
-      expect(() =>
-        appendAuditEntry(db, {
-          action: 'AUTH_LOGIN_FAILURE',
-          outcome: 'FAILURE',
-          actorType: 'ANONYMOUS',
-          requestId: 'test',
-          details: { reason: 'BAD_CREDENTIALS', password: 'bad' },
-        }),
-      ).toThrow('credential-like key');
-      expect(db.select().from(auditLog).all()).toEqual([]);
+      await expect(
+        (async () =>
+          await appendAuditEntry(db, {
+            action: 'AUTH_LOGIN_FAILURE',
+            outcome: 'FAILURE',
+            actorType: 'ANONYMOUS',
+            requestId: 'test',
+            details: { reason: 'BAD_CREDENTIALS', password: 'bad' },
+          }))(),
+      ).rejects.toThrow('credential-like key');
+      expect(await db.select().from(auditLog)).toEqual([]);
     } finally {
-      db.$client.close();
+      await db.$client.end();
     }
   });
 });
@@ -107,10 +108,10 @@ describe('audit text safety', () => {
     expect(sanitizeForLog('a', 0)).toBe('');
   });
 
-  it('escapes actor, subject and details text before serializing without affecting the description', () => {
-    const db = createMigratedDb();
+  it('escapes actor, subject and details text before serializing without affecting the description', async () => {
+    const db = await createMigratedDb();
     try {
-      appendAuditEntry(db, {
+      await appendAuditEntry(db, {
         action: 'ACCESS_DENIED',
         outcome: 'FAILURE',
         actorType: 'USER',
@@ -119,7 +120,7 @@ describe('audit text safety', () => {
         subjectLogin: 'known\u200d',
         details: { reason: 'PERMISSION', route: 'admin.users\nspoof' },
       });
-      expect(db.select().from(auditLog).get()).toMatchObject({
+      expect((await db.select().from(auditLog))[0]).toMatchObject({
         actorLogin: 'admin\\u000d\\u000a\\u202e',
         subjectLogin: 'known\\u200d',
         requestId: 'abc\\u000a123',
@@ -127,7 +128,7 @@ describe('audit text safety', () => {
         details: JSON.stringify({ reason: 'PERMISSION', route: 'admin.users\\u000aspoof' }),
       });
     } finally {
-      db.$client.close();
+      await db.$client.end();
     }
   });
 

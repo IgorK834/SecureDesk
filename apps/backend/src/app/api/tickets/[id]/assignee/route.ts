@@ -15,6 +15,6 @@ export const PATCH = defineRoute({
   auth: { stages: ['FULLY_AUTHENTICATED'], permission: PERMISSIONS.TICKETS_ASSIGN },
   params: TicketParams,
   body: AssignTicketBody,
-  handler: ({ session, params, body }) =>
-    noStoreJson(assignTicket(db, ticketActor(session), params.id, body.assignedToUserId)),
+  handler: async ({ session, params, body }) =>
+    noStoreJson(await assignTicket(db, ticketActor(session), params.id, body.assignedToUserId)),
 });

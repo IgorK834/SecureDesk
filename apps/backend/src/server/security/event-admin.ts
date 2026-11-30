@@ -114,7 +114,7 @@ export function toSecurityEventDto(row: SafeEventRow): SecurityEventDto {
   };
 }
 
-export function listSecurityEvents(db: AppDb, query: SecurityEventsQueryInput) {
+export async function listSecurityEvents(db: AppDb, query: SecurityEventsQueryInput) {
   const filters: (SQL | undefined)[] = [
     query.type ? eq(securityEvents.type, query.type) : undefined,
     query.severity ? eq(securityEvents.severity, query.severity) : undefined,
@@ -127,47 +127,39 @@ export function listSecurityEvents(db: AppDb, query: SecurityEventsQueryInput) {
     query.to ? lte(securityEvents.occurredAt, query.to) : undefined,
   ];
   const where = and(...filters);
-  const [{ total = 0 } = {}] = db
+  const [{ total = 0 } = {}] = await db
     .select({ total: count() })
     .from(securityEvents)
-    .where(where)
-    .all();
-  const items = db
-    .select(EVENT_COLUMNS)
-    .from(securityEvents)
-    .where(where)
-    .orderBy(desc(securityEvents.occurredAt), desc(securityEvents.id))
-    .limit(query.pageSize)
-    .offset((query.page - 1) * query.pageSize)
-    .all()
-    .map(toSecurityEventDto);
+    .where(where);
+  const items = (
+    await db
+      .select(EVENT_COLUMNS)
+      .from(securityEvents)
+      .where(where)
+      .orderBy(desc(securityEvents.occurredAt), desc(securityEvents.id))
+      .limit(query.pageSize)
+      .offset((query.page - 1) * query.pageSize)
+  ).map(toSecurityEventDto);
   return { items, total, page: query.page, pageSize: query.pageSize };
 }
 
 /** First acknowledgement wins; later calls return the same row without changing it. */
-export function acknowledgeSecurityEvent(db: AppDb, id: string, administratorId: string) {
-  return db.transaction(
-    (tx) => {
-      const existing = tx
-        .select(EVENT_COLUMNS)
-        .from(securityEvents)
-        .where(eq(securityEvents.id, id))
-        .get();
-      if (!existing) throw new NotFoundError();
-      if (!existing.acknowledgedAt) {
-        tx.update(securityEvents)
-          .set({ acknowledgedAt: clock.now(), acknowledgedBy: administratorId })
-          .where(and(eq(securityEvents.id, id), isNull(securityEvents.acknowledgedAt)))
-          .run();
-      }
-      const stored = tx
-        .select(EVENT_COLUMNS)
-        .from(securityEvents)
-        .where(eq(securityEvents.id, id))
-        .get();
-      if (!stored) throw new NotFoundError();
-      return toSecurityEventDto(stored);
-    },
-    { behavior: 'immediate' },
-  );
+export async function acknowledgeSecurityEvent(db: AppDb, id: string, administratorId: string) {
+  return await db.transaction(async (tx) => {
+    const existing = (
+      await tx.select(EVENT_COLUMNS).from(securityEvents).where(eq(securityEvents.id, id))
+    )[0];
+    if (!existing) throw new NotFoundError();
+    if (!existing.acknowledgedAt) {
+      await tx
+        .update(securityEvents)
+        .set({ acknowledgedAt: clock.now(), acknowledgedBy: administratorId })
+        .where(and(eq(securityEvents.id, id), isNull(securityEvents.acknowledgedAt)));
+    }
+    const stored = (
+      await tx.select(EVENT_COLUMNS).from(securityEvents).where(eq(securityEvents.id, id))
+    )[0];
+    if (!stored) throw new NotFoundError();
+    return toSecurityEventDto(stored);
+  });
 }

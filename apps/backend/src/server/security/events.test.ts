@@ -30,22 +30,23 @@ const T0 = new Date('2030-01-01T00:00:00.000Z');
 const fakeClock = new FakeClock(T0);
 
 let db: AppDb;
-beforeEach(() => {
+beforeEach(async () => {
   fakeClock.set(T0);
   fakeClock.install();
-  db = createMigratedDb();
+  db = await createMigratedDb();
   clearAlertDispatchers();
 });
-afterEach(() => {
+afterEach(async () => {
   vi.unstubAllEnvs(); // before the clock: it refuses to be uninstalled in production
   fakeClock.uninstall();
   clearAlertDispatchers();
   vi.useRealTimers();
-  db.$client.close();
+  await db.$client.end();
 });
 
-const rows = () => db.select().from(securityEvents).all();
-const row = (id: string) => db.select().from(securityEvents).where(eq(securityEvents.id, id)).get();
+const rows = async () => await db.select().from(securityEvents);
+const row = async (id: string) =>
+  (await db.select().from(securityEvents).where(eq(securityEvents.id, id)))[0];
 
 const locked = {
   type: 'ACCOUNT_LOCKED' as const,
@@ -146,8 +147,8 @@ describe('the event registry', () => {
 });
 
 describe('recordSecurityEvent', () => {
-  it('stores the event with the registry severity and returns its id', () => {
-    const id = recordSecurityEvent(db, {
+  it('stores the event with the registry severity and returns its id', async () => {
+    const id = await recordSecurityEvent(db, {
       ...locked,
       ipKey: '203.0.113.5',
       loginNormalized: 'admin',
@@ -155,7 +156,7 @@ describe('recordSecurityEvent', () => {
     });
 
     expect(id).toMatch(/^[0-9a-f-]{36}$/);
-    expect(row(id as string)).toStrictEqual({
+    expect(await row(id as string)).toStrictEqual({
       id,
       type: 'ACCOUNT_LOCKED',
       severity: 'WARNING',
@@ -174,17 +175,17 @@ describe('recordSecurityEvent', () => {
     });
   });
 
-  it('is synchronous: the row exists when the call returns', () => {
-    const id = recordSecurityEvent(db, locked);
+  it('is synchronous: the row exists when the call returns', async () => {
+    const id = await recordSecurityEvent(db, locked);
 
-    expect(rows().map((r) => r.id)).toStrictEqual([id]);
+    expect((await rows()).map((r) => r.id)).toStrictEqual([id]);
   });
 
-  it('links the event to a user and a honeytoken', () => {
-    const userId = insertUser(db, { login: 'ADMIN' });
-    db.insert(honeytokens).values({ id: 'trap', kind: 'ACCOUNT_TRAP', label: 'Trap' }).run();
+  it('links the event to a user and a honeytoken', async () => {
+    const userId = await insertUser(db, { login: 'ADMIN' });
+    await db.insert(honeytokens).values({ id: 'trap', kind: 'ACCOUNT_TRAP', label: 'Trap' });
 
-    const id = recordSecurityEvent(db, {
+    const id = await recordSecurityEvent(db, {
       type: 'HONEYTOKEN_TRIGGERED',
       requestId: 'r',
       userId,
@@ -192,28 +193,29 @@ describe('recordSecurityEvent', () => {
       details: { trapKind: 'ACCOUNT_TRAP' },
     });
 
-    expect(row(id as string)).toMatchObject({ userId, honeytokenId: 'trap' });
+    expect(await row(id as string)).toMatchObject({ userId, honeytokenId: 'trap' });
   });
 
-  it('cuts the user agent to 200 characters and keeps a shorter one whole', () => {
-    const long = recordSecurityEvent(db, { ...locked, userAgent: 'x'.repeat(5000) });
-    const exact = recordSecurityEvent(db, { ...locked, userAgent: 'y'.repeat(200) });
-    const none = recordSecurityEvent(db, { ...locked, userAgent: '' });
+  it('cuts the user agent to 200 characters and keeps a shorter one whole', async () => {
+    const long = await recordSecurityEvent(db, { ...locked, userAgent: 'x'.repeat(5000) });
+    const exact = await recordSecurityEvent(db, { ...locked, userAgent: 'y'.repeat(200) });
+    const none = await recordSecurityEvent(db, { ...locked, userAgent: '' });
 
-    expect(row(long as string)?.userAgent).toHaveLength(MAX_USER_AGENT_LENGTH);
-    expect(row(exact as string)?.userAgent).toBe('y'.repeat(200));
-    expect(row(none as string)?.userAgent).toBeNull();
+    expect((await row(long as string))?.userAgent).toHaveLength(MAX_USER_AGENT_LENGTH);
+    expect((await row(exact as string))?.userAgent).toBe('y'.repeat(200));
+    expect((await row(none as string))?.userAgent).toBeNull();
   });
 
   describe('refuses an event that does not match the registry', () => {
-    it('rejects an undeclared details key', () => {
-      expect(() =>
-        recordSecurityEvent(db, {
-          ...locked,
-          details: { ...locked.details, ipOfTheAttackersMother: 'x' } as never,
-        }),
-      ).toThrow(/do not match the declared schema/);
-      expect(rows()).toHaveLength(0);
+    it('rejects an undeclared details key', async () => {
+      await expect(
+        (async () =>
+          await recordSecurityEvent(db, {
+            ...locked,
+            details: { ...locked.details, ipOfTheAttackersMother: 'x' } as never,
+          }))(),
+      ).rejects.toThrow(/do not match the declared schema/);
+      expect(await rows()).toHaveLength(0);
     });
 
     it.each([
@@ -225,138 +227,163 @@ describe('recordSecurityEvent', () => {
       'captchaResponse',
       'CAPTCHA',
       'Password',
-    ])('rejects a details key that looks like a secret: %s', (key) => {
-      expect(() =>
-        recordSecurityEvent(db, { ...locked, details: { ...locked.details, [key]: 'x' } as never }),
-      ).toThrow(/looks like a secret/);
-      expect(rows()).toHaveLength(0);
+    ])('rejects a details key that looks like a secret: %s', async (key) => {
+      await expect(
+        (async () =>
+          await recordSecurityEvent(db, {
+            ...locked,
+            details: { ...locked.details, [key]: 'x' } as never,
+          }))(),
+      ).rejects.toThrow(/looks like a secret/);
+      expect(await rows()).toHaveLength(0);
     });
 
-    it('rejects a secret-looking key nested inside the details, and never repeats its value', () => {
-      const attempt = () =>
-        recordSecurityEvent(db, {
+    it('rejects a secret-looking key nested inside the details, and never repeats its value', async () => {
+      const attempt = async () =>
+        await recordSecurityEvent(db, {
           ...locked,
           details: { ...locked.details, extra: { deep: [{ token: 'hunter2' }] } } as never,
         });
 
-      expect(attempt).toThrow(/looks like a secret/);
-      expect(attempt).not.toThrow(/hunter2/);
+      const result = await attempt().catch((error: unknown) => error);
+      expect(result).toBeInstanceOf(Error);
+      expect(String(result)).toMatch(/looks like a secret/);
+      expect(String(result)).not.toContain('hunter2');
     });
 
-    it('rejects a value of the wrong shape', () => {
-      expect(() =>
-        recordSecurityEvent(db, { ...locked, details: { attempts: 0, lockedUntil: 'tomorrow' } }),
-      ).toThrow(/declared schema/);
-      expect(() => recordSecurityEvent(db, { ...locked, details: {} as never })).toThrow();
+    it('rejects a value of the wrong shape', async () => {
+      await expect(
+        (async () =>
+          await recordSecurityEvent(db, {
+            ...locked,
+            details: { attempts: 0, lockedUntil: 'tomorrow' },
+          }))(),
+      ).rejects.toThrow(/declared schema/);
+      await expect(
+        (async () => await recordSecurityEvent(db, { ...locked, details: {} as never }))(),
+      ).rejects.toThrow();
     });
 
-    it('rejects a type that is not in the registry', () => {
-      expect(() =>
-        recordSecurityEvent(db, { type: 'MADE_UP', requestId: 'r', details: {} } as never),
-      ).toThrow(/unknown event type/);
+    it('rejects a type that is not in the registry', async () => {
+      await expect(
+        (async () =>
+          await recordSecurityEvent(db, {
+            type: 'MADE_UP',
+            requestId: 'r',
+            details: {},
+          } as never))(),
+      ).rejects.toThrow(/unknown event type/);
     });
 
-    it('drops the event instead of throwing in production, so a request never fails over it', () => {
+    it('drops the event instead of throwing in production, so a request never fails over it', async () => {
       vi.stubEnv('NODE_ENV', 'production');
 
-      const bad = recordSecurityEvent(db, {
+      const bad = await recordSecurityEvent(db, {
         ...locked,
         details: { ...locked.details, password: 'x' } as never,
       });
-      const unknown = recordSecurityEvent(db, {
+      const unknown = await recordSecurityEvent(db, {
         type: 'MADE_UP',
         requestId: 'r',
         details: {},
       } as never);
-      const good = recordSecurityEvent(db, locked);
+      const good = await recordSecurityEvent(db, locked);
 
       expect(bad).toBeUndefined();
       expect(unknown).toBeUndefined();
-      expect(rows().map((r) => r.id)).toStrictEqual([good]);
+      expect((await rows()).map((r) => r.id)).toStrictEqual([good]);
     });
   });
 });
 
 describe('recordAggregated', () => {
-  it('SEC-54-independent: 1000 identical CAPTCHA_FAILED events from one address in one bucket are one row with count 1000', () => {
+  it('SEC-54-independent: 1000 identical CAPTCHA_FAILED events from one address in one bucket are one row with count 1000', async () => {
     const ids = new Set<string | undefined>();
-    for (let i = 0; i < 1000; i++) ids.add(recordAggregated(db, captchaFailed));
+    for (let i = 0; i < 1000; i++) ids.add(await recordAggregated(db, captchaFailed));
 
     expect(ids.size).toBe(1);
-    expect(rows()).toHaveLength(1);
-    expect(JSON.parse((rows()[0] as { details: string }).details)).toStrictEqual({
+    expect(await rows()).toHaveLength(1);
+    expect(JSON.parse(((await rows())[0] as { details: string }).details)).toStrictEqual({
       form: 'login',
       count: 1000,
     });
-  });
+  }, 15_000);
 
-  it('keeps one row per address', () => {
-    recordAggregated(db, captchaFailed);
-    recordAggregated(db, { ...captchaFailed, ipKey: '203.0.113.6' });
-    recordAggregated(db, { ...captchaFailed, ipKey: null });
-    recordAggregated(db, { ...captchaFailed, ipKey: null });
+  it('keeps one row per address', async () => {
+    await recordAggregated(db, captchaFailed);
+    await recordAggregated(db, { ...captchaFailed, ipKey: '203.0.113.6' });
+    await recordAggregated(db, { ...captchaFailed, ipKey: null });
+    await recordAggregated(db, { ...captchaFailed, ipKey: null });
 
-    expect(rows().map((r) => [r.ipKey, JSON.parse(r.details).count])).toStrictEqual([
+    expect((await rows()).map((r) => [r.ipKey, JSON.parse(r.details).count])).toStrictEqual([
       ['203.0.113.5', 1],
       ['203.0.113.6', 1],
       [null, 2],
     ]);
   });
 
-  it('keeps one row per type', () => {
-    recordAggregated(db, { type: 'HONEYPOT_TRIGGERED', requestId: 'r', ipKey: 'a', details: {} });
-    recordAggregated(db, { ...captchaFailed, ipKey: 'a' });
+  it('keeps one row per type', async () => {
+    await recordAggregated(db, {
+      type: 'HONEYPOT_TRIGGERED',
+      requestId: 'r',
+      ipKey: 'a',
+      details: {},
+    });
+    await recordAggregated(db, { ...captchaFailed, ipKey: 'a' });
 
-    expect(
-      rows()
-        .map((r) => r.type)
-        .sort(),
-    ).toStrictEqual(['CAPTCHA_FAILED', 'HONEYPOT_TRIGGERED']);
+    expect((await rows()).map((r) => r.type).sort()).toStrictEqual([
+      'CAPTCHA_FAILED',
+      'HONEYPOT_TRIGGERED',
+    ]);
   });
 
-  it('starts a new row in the next 5-minute bucket, and not a moment before', () => {
-    recordAggregated(db, captchaFailed);
+  it('starts a new row in the next 5-minute bucket, and not a moment before', async () => {
+    await recordAggregated(db, captchaFailed);
     fakeClock.set(new Date(T0.getTime() + AGGREGATION_BUCKET_MS - 1));
-    recordAggregated(db, captchaFailed);
-    expect(rows()).toHaveLength(1);
+    await recordAggregated(db, captchaFailed);
+    expect(await rows()).toHaveLength(1);
 
     fakeClock.set(new Date(T0.getTime() + AGGREGATION_BUCKET_MS));
-    recordAggregated(db, captchaFailed);
+    await recordAggregated(db, captchaFailed);
 
-    expect(rows().map((r) => JSON.parse(r.details).count)).toStrictEqual([2, 1]);
+    expect((await rows()).map((r) => JSON.parse(r.details).count)).toStrictEqual([2, 1]);
   });
 
-  it('buckets by the wall clock, so an event late in a bucket does not stretch it', () => {
+  it('buckets by the wall clock, so an event late in a bucket does not stretch it', async () => {
     fakeClock.set(new Date(T0.getTime() + AGGREGATION_BUCKET_MS - 1000));
-    recordAggregated(db, captchaFailed);
+    await recordAggregated(db, captchaFailed);
     fakeClock.set(new Date(T0.getTime() + AGGREGATION_BUCKET_MS + 1000));
-    recordAggregated(db, captchaFailed);
+    await recordAggregated(db, captchaFailed);
 
-    expect(rows()).toHaveLength(2);
+    expect(await rows()).toHaveLength(2);
   });
 
-  it('keeps the details and the context of the first occurrence', () => {
-    recordAggregated(db, { ...captchaFailed, userAgent: 'first' });
-    recordAggregated(db, { ...captchaFailed, userAgent: 'second', requestId: 'later' });
+  it('keeps the details and the context of the first occurrence', async () => {
+    await recordAggregated(db, { ...captchaFailed, userAgent: 'first' });
+    await recordAggregated(db, { ...captchaFailed, userAgent: 'second', requestId: 'later' });
 
-    expect(rows()).toMatchObject([{ userAgent: 'first', requestId: 'req-3' }]);
+    expect(await rows()).toMatchObject([{ userAgent: 'first', requestId: 'req-3' }]);
   });
 
-  it('refuses a type that is not aggregated', () => {
-    expect(() => recordAggregated(db, { ...locked } as never)).toThrow(/not an aggregated/);
-    expect(rows()).toHaveLength(0);
+  it('refuses a type that is not aggregated', async () => {
+    await expect(
+      (async () => await recordAggregated(db, { ...locked } as never))(),
+    ).rejects.toThrow(/not an aggregated/);
+    expect(await rows()).toHaveLength(0);
   });
 
-  it('refuses secret-looking details and drops them in production', () => {
+  it('refuses secret-looking details and drops them in production', async () => {
     const bad = { ...captchaFailed, details: { form: 'login', captchaAnswer: 'x' } } as never;
-    expect(() => recordAggregated(db, bad)).toThrow(/looks like a secret/);
+    await expect((async () => await recordAggregated(db, bad))()).rejects.toThrow(
+      /looks like a secret/,
+    );
 
     vi.stubEnv('NODE_ENV', 'production');
-    expect(recordAggregated(db, bad)).toBeUndefined();
+    expect(await recordAggregated(db, bad)).toBeUndefined();
     expect(
-      recordAggregated(db, { ...captchaFailed, type: 'ACCOUNT_LOCKED' } as never),
+      await recordAggregated(db, { ...captchaFailed, type: 'ACCOUNT_LOCKED' } as never),
     ).toBeUndefined();
-    expect(rows()).toHaveLength(0);
+    expect(await rows()).toHaveLength(0);
   });
 });
 
@@ -368,19 +395,21 @@ describe('alerts', () => {
 
   it('sends a CRITICAL event to the dispatchers and records SENT with the time of the attempt', async () => {
     const received: SecurityEventRecord[] = [];
+    const delivery = Promise.withResolvers<{ outcome: 'SENT' }>();
     registerAlertDispatcher(
       dispatcher((event) => {
         received.push(event);
-        return Promise.resolve({ outcome: 'SENT' });
+        return delivery.promise;
       }),
     );
 
-    const id = recordSecurityEvent(db, { ...decoy, userAgent: 'curl/8' });
-    expect(row(id as string)?.alertStatus).toBe('PENDING');
+    const id = await recordSecurityEvent(db, { ...decoy, userAgent: 'curl/8' });
+    expect((await row(id as string))?.alertStatus).toBe('PENDING');
     fakeClock.advance(1500);
+    delivery.resolve({ outcome: 'SENT' });
     await flushPendingAlerts();
 
-    expect(row(id as string)).toMatchObject({
+    expect(await row(id as string)).toMatchObject({
       alertStatus: 'SENT',
       alertAttemptedAt: new Date(T0.getTime() + 1500),
     });
@@ -409,7 +438,7 @@ describe('alerts', () => {
       }),
     );
 
-    recordSecurityEvent(db, { ...decoy, userAgent: 'secret-looking-agent' });
+    await recordSecurityEvent(db, { ...decoy, userAgent: 'secret-looking-agent' });
     await flushPendingAlerts();
 
     expect(JSON.stringify(seen)).not.toContain('secret-looking-agent');
@@ -419,27 +448,27 @@ describe('alerts', () => {
     const send = vi.fn(() => Promise.resolve({ outcome: 'SENT' as const }));
     registerAlertDispatcher(dispatcher(send));
 
-    const id = recordSecurityEvent(db, locked);
+    const id = await recordSecurityEvent(db, locked);
     await flushPendingAlerts();
 
     expect(send).not.toHaveBeenCalled();
-    expect(row(id as string)?.alertStatus).toBe('NONE');
+    expect((await row(id as string))?.alertStatus).toBe('NONE');
   });
 
   it('records NONE for an alerting event when no dispatcher is registered', async () => {
-    const id = recordSecurityEvent(db, decoy);
+    const id = await recordSecurityEvent(db, decoy);
     await flushPendingAlerts();
 
-    expect(row(id as string)).toMatchObject({ alertStatus: 'NONE', alertAttemptedAt: null });
+    expect(await row(id as string)).toMatchObject({ alertStatus: 'NONE', alertAttemptedAt: null });
   });
 
   it('records SUPPRESSED when the dispatcher deduplicated the alert', async () => {
     registerAlertDispatcher(dispatcher(() => Promise.resolve({ outcome: 'SUPPRESSED' })));
 
-    const id = recordSecurityEvent(db, decoy);
+    const id = await recordSecurityEvent(db, decoy);
     await flushPendingAlerts();
 
-    expect(row(id as string)?.alertStatus).toBe('SUPPRESSED');
+    expect((await row(id as string))?.alertStatus).toBe('SUPPRESSED');
   });
 
   it('SEC-54 keeps the event and the request successful when a dispatcher throws, and records FAILED', async () => {
@@ -449,28 +478,28 @@ describe('alerts', () => {
       }),
     );
 
-    const id = recordSecurityEvent(db, decoy);
+    const id = await recordSecurityEvent(db, decoy);
     expect(id).toBeDefined();
     await flushPendingAlerts();
 
-    expect(row(id as string)).toMatchObject({
+    expect(await row(id as string)).toMatchObject({
       alertStatus: 'FAILED',
       type: 'DECOY_RESOURCE_ACCESSED',
     });
-    expect(rows()).toHaveLength(1);
+    expect(await rows()).toHaveLength(1);
   });
 
   it('SEC-54 returns at once and records FAILED when a dispatcher hangs', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     registerAlertDispatcher(dispatcher(() => new Promise(() => undefined)));
 
-    const id = recordSecurityEvent(db, decoy);
-    expect(row(id as string)?.alertStatus).toBe('PENDING');
+    const id = await recordSecurityEvent(db, decoy);
+    expect((await row(id as string))?.alertStatus).toBe('PENDING');
 
     await vi.advanceTimersByTimeAsync(3000);
     await flushPendingAlerts();
 
-    expect(row(id as string)?.alertStatus).toBe('FAILED');
+    expect((await row(id as string))?.alertStatus).toBe('FAILED');
   });
 
   it('survives the database being closed while an alert is in flight', async () => {
@@ -483,13 +512,13 @@ describe('alerts', () => {
           }),
       ),
     );
-    recordSecurityEvent(db, decoy);
+    await recordSecurityEvent(db, decoy);
 
-    db.$client.close();
+    await db.$client.end();
     finish?.();
 
     await expect(flushPendingAlerts()).resolves.toBeUndefined();
-    db = createMigratedDb(); // for afterEach
+    db = await createMigratedDb(); // for afterEach
   });
 
   it('flushPendingAlerts resolves at once when nothing is pending', async () => {
@@ -498,49 +527,44 @@ describe('alerts', () => {
 });
 
 describe('retention from the write path', () => {
-  it('purges expired rows when an event is recorded, but at most every 5 minutes', () => {
+  it('purges expired rows when an event is recorded, but at most every 5 minutes', async () => {
     const expired = new Date(T0.getTime() - 100 * 24 * 60 * 60 * 1000);
-    const insertOld = (id: string) =>
-      db
-        .insert(securityEvents)
-        .values({
-          id,
-          type: 'ACCOUNT_LOCKED',
-          severity: 'INFO',
-          occurredAt: expired,
-          details: '{}',
-          requestId: 'r',
-        })
-        .run();
-
-    insertOld('old-1');
-    recordSecurityEvent(db, locked);
-    expect(rows().map((r) => r.id)).not.toContain('old-1');
-
-    insertOld('old-2');
-    recordSecurityEvent(db, locked);
-    expect(rows().map((r) => r.id)).toContain('old-2');
-
-    fakeClock.advance(5 * 60 * 1000);
-    recordSecurityEvent(db, locked);
-    expect(rows().map((r) => r.id)).not.toContain('old-2');
-  });
-
-  it('uses the retention the administrator configured', () => {
-    db.insert(securitySettings).values({ id: 1, securityEventRetentionDays: 7 }).run();
-    db.insert(securityEvents)
-      .values({
-        id: 'eight-days',
+    const insertOld = async (id: string) =>
+      await db.insert(securityEvents).values({
+        id,
         type: 'ACCOUNT_LOCKED',
         severity: 'INFO',
-        occurredAt: new Date(T0.getTime() - 8 * 24 * 60 * 60 * 1000),
+        occurredAt: expired,
         details: '{}',
         requestId: 'r',
-      })
-      .run();
+      });
 
-    recordSecurityEvent(db, locked);
+    await insertOld('00000000-0000-4000-8000-000000000001');
+    await recordSecurityEvent(db, locked);
+    expect((await rows()).map((r) => r.id)).not.toContain('00000000-0000-4000-8000-000000000001');
 
-    expect(rows().map((r) => r.id)).not.toContain('eight-days');
+    await insertOld('00000000-0000-4000-8000-000000000002');
+    await recordSecurityEvent(db, locked);
+    expect((await rows()).map((r) => r.id)).toContain('00000000-0000-4000-8000-000000000002');
+
+    fakeClock.advance(5 * 60 * 1000);
+    await recordSecurityEvent(db, locked);
+    expect((await rows()).map((r) => r.id)).not.toContain('00000000-0000-4000-8000-000000000002');
+  });
+
+  it('uses the retention the administrator configured', async () => {
+    await db.insert(securitySettings).values({ id: 1, securityEventRetentionDays: 7 });
+    await db.insert(securityEvents).values({
+      id: '00000000-0000-4000-8000-000000000003',
+      type: 'ACCOUNT_LOCKED',
+      severity: 'INFO',
+      occurredAt: new Date(T0.getTime() - 8 * 24 * 60 * 60 * 1000),
+      details: '{}',
+      requestId: 'r',
+    });
+
+    await recordSecurityEvent(db, locked);
+
+    expect((await rows()).map((r) => r.id)).not.toContain('00000000-0000-4000-8000-000000000003');
   });
 });

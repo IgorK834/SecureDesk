@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import path from 'node:path';
-import { SqliteScenarioStore } from './database.ts';
+import { openPostgresFixture, SqliteScenarioStore, type ScenarioStore } from './database.ts';
 import { validateE2eDatabase, validateTarget } from './guards.ts';
 import { BotHttpClient } from './http-client.ts';
 import { RequestBudget } from './request-budget.ts';
@@ -50,10 +50,18 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     allowHost: options.allowHost,
     ownershipConfirmed: process.env.BOTSIM_I_OWN_THE_TARGET,
   });
-  const databasePath = validateE2eDatabase(options.database);
-  if (!existsSync(databasePath)) throw new Error(`E2E database does not exist: ${databasePath}`);
   const origin = new URL(options.origin ?? target.origin).origin;
-  const store = new SqliteScenarioStore(databasePath);
+  let store: ScenarioStore;
+  if (process.env.DATABASE_TEST_TEMPLATE && !argv.includes('--database')) {
+    if (target.origin !== 'http://127.0.0.1:3000' || origin !== 'http://localhost:4200') {
+      throw new Error('PostgreSQL fixtures require the local browser test application.');
+    }
+    store = await openPostgresFixture();
+  } else {
+    const databasePath = validateE2eDatabase(options.database);
+    if (!existsSync(databasePath)) throw new Error(`E2E database does not exist: ${databasePath}`);
+    store = new SqliteScenarioStore(databasePath);
+  }
   try {
     const budget = new RequestBudget();
     const client = new BotHttpClient(target, origin, budget);
@@ -64,7 +72,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     console.log(`Wrote ${path.resolve('output/bot-sim-report.json')}`);
     console.log(`Wrote ${path.resolve('output/bot-sim-summary.md')}`);
   } finally {
-    store.close();
+    await store.close();
   }
 }
 

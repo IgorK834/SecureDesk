@@ -4,10 +4,10 @@ import path from 'node:path';
 import { sql } from 'drizzle-orm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-type GlobalWithDb = { __securedeskDb?: { $client: { close(): void } } };
+type GlobalWithDb = { __securedeskDb?: { $client: { end(): Promise<void> } } };
 
-afterEach(() => {
-  (globalThis as GlobalWithDb).__securedeskDb?.$client.close();
+afterEach(async () => {
+  await (globalThis as GlobalWithDb).__securedeskDb?.$client.end();
   delete (globalThis as GlobalWithDb).__securedeskDb;
   vi.unstubAllEnvs();
   vi.resetModules();
@@ -36,10 +36,10 @@ describe('db (lazy singleton)', () => {
 
   it('fails with a clear configuration error on first use when the path is missing', async () => {
     vi.stubEnv('NODE_ENV', 'test');
-    vi.stubEnv('TEST_DATABASE_PATH', '');
+    vi.stubEnv('DATABASE_URL', '');
     const { db } = await import('./client');
 
-    expect(() => db.$client).toThrow(/TEST_DATABASE_PATH is not set/);
+    expect(() => db.$client).toThrow(/Set DATABASE_URL to a PostgreSQL connection URL/);
   });
 
   it('reuses one connection when the module is re-evaluated (Next.js dev HMR)', async () => {
@@ -55,13 +55,15 @@ describe('db (lazy singleton)', () => {
     useMemoryDb();
     const { db } = await import('./client');
 
-    expect(db.$client.pragma('foreign_keys', { simple: true })).toBe(1);
+    expect((await db.$client.query('SHOW session_replication_role')).rows).toEqual([
+      { session_replication_role: 'origin' },
+    ]);
   });
 
   it('forwards Drizzle methods correctly, so query code can use it like a normal db', async () => {
     useMemoryDb();
     const { db } = await import('./client');
 
-    expect(db.all(sql`SELECT 1 AS x`)).toEqual([{ x: 1 }]);
+    expect((await db.execute(sql`SELECT 1 AS x`)).rows).toEqual([{ x: 1 }]);
   });
 });

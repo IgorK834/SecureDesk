@@ -72,12 +72,12 @@ export async function issueTemporaryCredential(
  * handle so the caller can also end the user's sessions atomically. It throws when no such user
  * exists, instead of leaving an administrator holding a password that works for nobody.
  */
-export function applyTemporaryCredential(
+export async function applyTemporaryCredential(
   tx: Pick<AppDb, 'update'>,
   userId: string,
   credential: Pick<TemporaryCredential, 'hash' | 'expiresAt'>,
-): void {
-  const { changes } = tx
+): Promise<void> {
+  const { rowCount: changes } = await tx
     .update(users)
     .set({
       passwordHash: credential.hash,
@@ -85,7 +85,6 @@ export function applyTemporaryCredential(
       temporaryPasswordExpiresAt: credential.expiresAt,
       updatedAt: clock.now(),
     })
-    .where(eq(users.id, userId))
-    .run();
+    .where(eq(users.id, userId));
   if (changes === 0) throw new Error('Cannot apply a temporary credential: user not found.');
 }

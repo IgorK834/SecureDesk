@@ -39,9 +39,9 @@ export function escapeLike(text: string): string {
   return text.replace(/[\\%_]/g, '\\$&');
 }
 
-/** `column` contains `text` literally. SQLite's LIKE ignores case for ASCII letters only. */
+/** `column` contains `text` literally. PostgreSQL ILIKE ignores case. */
 const containing = (column: SQLWrapper, text: string): SQL =>
-  sql`${column} LIKE ${`%${escapeLike(text)}%`} ESCAPE '\\'`;
+  sql`${column} ILIKE ${`%${escapeLike(text)}%`} ESCAPE '\\'`;
 
 function statusOf(user: AdminUserDto): UserStatus {
   if (user.isBlocked) return 'blocked';
@@ -63,10 +63,10 @@ export interface ListUsersInput {
  * login is compared in its normalized form, like everywhere else a login is looked up, so
  * `EMPLOYEE` finds `employee1`; the names are compared as typed.
  */
-export function listUsers(
+export async function listUsers(
   db: QueryDb,
   { q, role, status, page, pageSize }: ListUsersInput,
-): { items: AdminUserDto[]; total: number } {
+): Promise<{ items: AdminUserDto[]; total: number }> {
   const where = and(
     isNull(users.deletedAt),
     q
@@ -79,38 +79,39 @@ export function listUsers(
     role ? eq(users.roleId, roleIdOf(role)) : undefined,
   );
 
-  const rows = db
+  const rows = await db
     .select(ADMIN_USER_COLUMNS)
     .from(users)
     .where(where)
-    .orderBy(asc(users.loginNormalized), asc(users.id))
-    .all();
+    .orderBy(asc(users.loginNormalized), asc(users.id));
   const now = clock.now();
-  const maxAttempts = readSecuritySettings(db).maxFailedLoginAttempts;
-  const matching = rows
-    .map((row) =>
+  const maxAttempts = (await readSecuritySettings(db)).maxFailedLoginAttempts;
+  const projected = await Promise.all(
+    rows.map(async (row) =>
       toAdminUserDto(
         row,
-        accountLockedUntil(db, normalizeLogin(row.login), now, maxAttempts) ?? null,
+        (await accountLockedUntil(db, normalizeLogin(row.login), now, maxAttempts)) ?? null,
       ),
-    )
-    .filter((user) => !status || statusOf(user) === status);
+    ),
+  );
+  const matching = projected.filter((user) => !status || statusOf(user) === status);
   const offset = (page - 1) * pageSize;
 
   return { items: matching.slice(offset, offset + pageSize), total: matching.length };
 }
 
 /** One account, or "not found" when there is none or it was deleted. */
-export function getUser(db: QueryDb, id: string): AdminUserDto {
-  const row = db
-    .select(ADMIN_USER_COLUMNS)
-    .from(users)
-    .where(and(eq(users.id, id), isNull(users.deletedAt)))
-    .get();
+export async function getUser(db: QueryDb, id: string): Promise<AdminUserDto> {
+  const row = (
+    await db
+      .select(ADMIN_USER_COLUMNS)
+      .from(users)
+      .where(and(eq(users.id, id), isNull(users.deletedAt)))
+  )[0];
   if (!row) throw new NotFoundError();
-  const maxAttempts = readSecuritySettings(db).maxFailedLoginAttempts;
+  const maxAttempts = (await readSecuritySettings(db)).maxFailedLoginAttempts;
   return toAdminUserDto(
     row,
-    accountLockedUntil(db, normalizeLogin(row.login), clock.now(), maxAttempts) ?? null,
+    (await accountLockedUntil(db, normalizeLogin(row.login), clock.now(), maxAttempts)) ?? null,
   );
 }

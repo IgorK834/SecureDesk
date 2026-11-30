@@ -13,4 +13,6 @@ runs:
         cache: ${{ inputs.install == 'true' && 'npm' || '' }}
     - if: inputs.install == 'true'
       shell: bash
-      run: npm ci
+      run: |
+        node scripts/check-lockfile.mjs
+        npm ci

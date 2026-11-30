@@ -1,0 +1,47 @@
+env:
+  contexts:
+    - name: compose-spa
+      urls: ['http://frontend:8080']
+      includePaths: ['http://frontend:8080/.*']
+  parameters:
+    failOnError: true
+    failOnWarning: true
+
+jobs:
+  - type: passiveScan-config
+    parameters:
+      scanOnlyInScope: true
+  - type: requestor
+    requests:
+      - url: http://frontend:8080/
+        method: GET
+        responseCode: 200
+      - url: http://frontend:8080/login
+        method: GET
+        responseCode: 200
+      - url: http://frontend:8080/api/health
+        method: GET
+        responseCode: 200
+      - url: http://frontend:8080/api/auth/me
+        name: Guest session
+        method: GET
+        headers: ['Cookie:ZAP_GUEST_SESSION']
+        responseCode: 200
+      - url: http://frontend:8080/api/auth/me
+        name: Manager session
+        method: GET
+        headers: ['Cookie:ZAP_MANAGER_SESSION']
+        responseCode: 200
+  - type: passiveScan-wait
+    parameters:
+      maxDuration: 3
+  - type: report
+    parameters:
+      template: traditional-html
+      reportDir: /zap/wrk
+      reportFile: baseline.html
+  - type: report
+    parameters:
+      template: traditional-json
+      reportDir: /zap/wrk
+      reportFile: baseline.json

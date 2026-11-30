@@ -72,8 +72,8 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-function addUser(overrides: Partial<typeof users.$inferInsert> = {}) {
-  return insertUser(db, {
+async function addUser(overrides: Partial<typeof users.$inferInsert> = {}) {
+  return await insertUser(db, {
     login: 'employee1',
     firstName: 'Jan',
     lastName: 'Kowalski',
@@ -100,7 +100,7 @@ const loginAs = (login: string, password: string = PASSWORD) => post({ login, pa
 
 describe('failed credential audit entries', () => {
   it('SEC-65 stores an existing subject login and a keyed reference for an unknown login', async () => {
-    addUser();
+    await addUser();
     vi.stubEnv('TRUST_PROXY', 'true');
     vi.stubEnv('TRUSTED_PROXY_HOPS', '1');
     const address = '2001:db8::1234';
@@ -111,7 +111,7 @@ describe('failed credential audit entries', () => {
     ).toBe(401);
     expect((await loginAs('unknown-private-input', wrong)).status).toBe(401);
 
-    const entries = db.select().from(auditLog).orderBy(auditLog.seq).all();
+    const entries = await db.select().from(auditLog).orderBy(auditLog.seq);
     expect(entries).toMatchObject([
       { subjectLogin: 'employee1', subjectRef: null, actorType: 'ANONYMOUS', ip: address },
       {
@@ -127,7 +127,7 @@ describe('failed credential audit entries', () => {
   it('SEC-66 stores one refusal with a fixed description for a login containing a newline', async () => {
     const response = await loginAs('admin\n2026-11-26T00:00:00.000Z AUTH_LOGIN_SUCCESS ok');
     expect(response.status).toBe(401);
-    const entries = db.select().from(auditLog).all();
+    const entries = await db.select().from(auditLog);
     expect(entries).toMatchObject([
       {
         action: 'AUTH_LOGIN_FAILURE',
@@ -143,14 +143,14 @@ describe('failed credential audit entries', () => {
   });
 
   it('keeps the same refusal when the audit write fails', async () => {
-    rejectAuditInserts(db);
+    await rejectAuditInserts(db);
     const response = await loginAs('unknown-private-input');
     expect(response.status).toBe(401);
     expect(await response.text()).toBe(GENERIC_401);
     expect(vi.mocked(console.info)).toHaveBeenCalledWith(
       expect.stringContaining('audit.append.failure'),
     );
-    expect(db.select().from(auditLog).all()).toEqual([]);
+    expect(await db.select().from(auditLog)).toEqual([]);
   });
 });
 
@@ -162,10 +162,10 @@ function cookieValue(response: Response): string {
 
 describe('POST /api/auth/login: success', () => {
   it('SEC-73 returns generic AUDIT_UNAVAILABLE and rolls back session creation and revocation', async () => {
-    const id = addUser();
-    const original = createSession(db, id, 'FULLY_AUTHENTICATED');
-    const before = db.select().from(sessions).all();
-    rejectAuditInserts(db);
+    const id = await addUser();
+    const original = await createSession(db, id, 'FULLY_AUTHENTICATED');
+    const before = await db.select().from(sessions);
+    await rejectAuditInserts(db);
 
     const response = await post(
       { login: 'employee1', password: PASSWORD },
@@ -182,15 +182,15 @@ describe('POST /api/auth/login: success', () => {
       },
     });
     expect(response.headers.getSetCookie()).toEqual([]);
-    expect(db.select().from(sessions).all()).toEqual(before);
-    expect(db.select().from(auditLog).all()).toEqual([]);
-    expect(db.select({ outcome: loginAttempts.outcome }).from(loginAttempts).all()).toEqual([
+    expect(await db.select().from(sessions)).toEqual(before);
+    expect(await db.select().from(auditLog)).toEqual([]);
+    expect(await db.select({ outcome: loginAttempts.outcome }).from(loginAttempts)).toEqual([
       { outcome: 'PENDING' },
     ]);
   });
 
   it('returns 200, a session cookie and a body without any hash or token', async () => {
-    const id = addUser();
+    const id = await addUser();
 
     const response = await loginAs('employee1');
     const text = await response.text();
@@ -204,13 +204,13 @@ describe('POST /api/auth/login: success', () => {
     expect(text).not.toMatch(/hash|token|argon2|\$/i);
     expect(text).not.toContain(cookieValue(response));
     expect(response.headers.get('Cache-Control')).toBe('no-store');
-    expect(db.select().from(auditLog).all()).toMatchObject([
+    expect(await db.select().from(auditLog)).toMatchObject([
       { action: 'AUTH_LOGIN_SUCCESS', actorType: 'USER', actorUserId: id, actorLogin: 'employee1' },
     ]);
   });
 
   it('sets a protected session cookie and the Angular-readable XSRF cookie', async () => {
-    addUser();
+    await addUser();
 
     const response = await loginAs('employee1');
 
@@ -231,18 +231,18 @@ describe('POST /api/auth/login: success', () => {
   });
 
   it('backs the cookie with a stored session that holds only the token digest', async () => {
-    const id = addUser();
+    const id = await addUser();
 
     const token = cookieValue(await loginAs('employee1'));
 
-    const rows = db.select().from(sessions).all();
+    const rows = await db.select().from(sessions);
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ userId: id, tokenHash: hashSessionToken(token) });
   });
 
   it('can run over plain HTTP in development when COOKIE_SECURE=false', async () => {
     vi.stubEnv('COOKIE_SECURE', 'false');
-    addUser();
+    await addUser();
 
     const response = await loginAs('employee1');
 
@@ -254,7 +254,7 @@ describe('POST /api/auth/login: success', () => {
   });
 
   it('trims the login but takes the password exactly as sent', async () => {
-    addUser({ passwordHash: await hashPassword(' spaced password ') });
+    await addUser({ passwordHash: await hashPassword(' spaced password ') });
 
     expect((await post({ login: '  employee1  ', password: ' spaced password ' })).status).toBe(
       200,
@@ -265,13 +265,13 @@ describe('POST /api/auth/login: success', () => {
   it('accepts the longest allowed login and password', async () => {
     const longLogin = 'l'.repeat(64);
     const longPassword = 'p'.repeat(1024);
-    addUser({ login: longLogin, passwordHash: await hashPassword(longPassword) });
+    await addUser({ login: longLogin, passwordHash: await hashPassword(longPassword) });
 
     expect((await loginAs(longLogin, longPassword)).status).toBe(200);
   });
 
   it('accepts the strict Module 2 guard fields while their stages are pass-through', async () => {
-    addUser();
+    await addUser();
 
     const internal = await post({
       login: 'employee1',
@@ -285,7 +285,7 @@ describe('POST /api/auth/login: success', () => {
   });
 
   it('replaces a session cookie the request already carried, so a planted one is useless', async () => {
-    addUser();
+    await addUser();
     const planted = cookieValue(await loginAs('employee1'));
 
     const response = await post(
@@ -296,13 +296,7 @@ describe('POST /api/auth/login: success', () => {
     const fresh = cookieValue(response);
     expect(response.status).toBe(200);
     expect(fresh).not.toBe(planted);
-    const byDigest = new Map(
-      db
-        .select()
-        .from(sessions)
-        .all()
-        .map((row) => [row.tokenHash, row]),
-    );
+    const byDigest = new Map((await db.select().from(sessions)).map((row) => [row.tokenHash, row]));
     expect(byDigest.get(hashSessionToken(planted))?.revokedAt).not.toBeNull();
     expect(byDigest.get(hashSessionToken(fresh))?.revokedAt).toBeNull();
   });
@@ -357,10 +351,10 @@ describe('POST /api/auth/login: accounts created by the seed', () => {
 
 describe('POST /api/auth/login: failures reveal nothing (SEC-01, SEC-02)', () => {
   async function refusals() {
-    addUser({ login: 'wrongpass' });
-    addUser({ login: 'blocked', isBlocked: true });
-    addUser({ login: 'deleted', deletedAt: T0 });
-    addUser({
+    await addUser({ login: 'wrongpass' });
+    await addUser({ login: 'blocked', isBlocked: true });
+    await addUser({ login: 'deleted', deletedAt: T0 });
+    await addUser({
       login: 'expired',
       mustChangePassword: true,
       temporaryPasswordExpiresAt: new Date(T0.getTime() - 1),
@@ -385,7 +379,7 @@ describe('POST /api/auth/login: failures reveal nothing (SEC-01, SEC-02)', () =>
     const headerSets = responses.map((r) => JSON.stringify([...r.headers].sort()));
     expect(new Set(headerSets).size).toBe(1);
     expect(responses[0]?.headers.get('Cache-Control')).toBe('no-store');
-    expect(db.select().from(sessions).all()).toHaveLength(0);
+    expect(await db.select().from(sessions)).toHaveLength(0);
   });
 
   it.each([
@@ -396,13 +390,13 @@ describe('POST /api/auth/login: failures reveal nothing (SEC-01, SEC-02)', () =>
   ])(
     'never authenticates, and never errors, for the login %j (SEC-25)',
     async (login, password) => {
-      addUser({ login: 'ADMIN' });
+      await addUser({ login: 'ADMIN' });
 
       const response = await post({ login, password });
 
       expect(response.status).toBe(401);
       expect(await response.text()).toBe(GENERIC_401);
-      expect(db.select().from(users).all()).toHaveLength(1);
+      expect(await db.select().from(users)).toHaveLength(1);
     },
   );
 });
@@ -411,14 +405,12 @@ describe('POST /api/auth/login: honeypot and account trap', () => {
   const responseHeaders = (response: Response) => Object.fromEntries(response.headers.entries());
 
   it('SEC-49 returns the generic 401 after one dummy verification and records only an IP strike', async () => {
-    addUser();
+    await addUser();
     const ordinary = await loginAs('employee1', 'wrong password');
     const ordinaryText = await ordinary.text();
-    const accountAttemptsBefore = db
-      .select()
-      .from(loginAttempts)
-      .all()
-      .filter((attempt) => attempt.loginNormalized === 'employee1').length;
+    const accountAttemptsBefore = (await db.select().from(loginAttempts)).filter(
+      (attempt) => attempt.loginNormalized === 'employee1',
+    ).length;
     vi.mocked(verifyPassword).mockClear();
     vi.mocked(verifyCaptchaOrThrow).mockClear();
 
@@ -435,37 +427,34 @@ describe('POST /api/auth/login: honeypot and account trap', () => {
     expect(verifyPassword).toHaveBeenCalledOnce();
     expect(vi.mocked(verifyPassword).mock.calls[0]?.[0]).not.toBe(passwordHash);
     expect(verifyCaptchaOrThrow).not.toHaveBeenCalled();
-    const attempts = db.select().from(loginAttempts).all();
+    const attempts = await db.select().from(loginAttempts);
     expect(attempts.filter((attempt) => attempt.loginNormalized === 'employee1')).toHaveLength(
       accountAttemptsBefore,
     );
     expect(attempts.filter((attempt) => attempt.kind === 'HONEYPOT')).toMatchObject([
       { loginNormalized: null, ipKey: 'unknown', outcome: 'FAILED' },
     ]);
-    expect(db.select().from(securityEvents).all()).toMatchObject([
+    expect(await db.select().from(securityEvents)).toMatchObject([
       { type: 'HONEYPOT_TRIGGERED', severity: 'WARNING', ipKey: 'unknown' },
     ]);
   });
 
   it('SEC-50 lets an absent or empty website pass to CAPTCHA without a honeypot signal', async () => {
-    addUser();
+    await addUser();
 
     expect((await post({ login: 'employee1', password: 'wrong' })).status).toBe(401);
     expect((await post({ login: 'employee1', password: 'wrong', website: '' })).status).toBe(401);
 
     expect(verifyCaptchaOrThrow).toHaveBeenCalledTimes(2);
-    expect(
-      db
-        .select()
-        .from(loginAttempts)
-        .all()
-        .map((attempt) => attempt.kind),
-    ).toStrictEqual(['CREDENTIAL', 'CREDENTIAL']);
-    expect(db.select().from(securityEvents).all()).toHaveLength(0);
+    expect((await db.select().from(loginAttempts)).map((attempt) => attempt.kind)).toStrictEqual([
+      'CREDENTIAL',
+      'CREDENTIAL',
+    ]);
+    expect(await db.select().from(securityEvents)).toHaveLength(0);
   });
 
   it('SEC-34/SEC-51 makes backup_admin indistinguishable from an unknown login and alerts once', async () => {
-    db.transaction((tx) => seedHoneytokens(tx));
+    await db.transaction(async (tx) => await seedHoneytokens(tx));
     vi.stubEnv('NODE_ENV', 'test');
     vi.stubEnv('CANARY_ALERTS_ENABLED', 'true');
     vi.stubEnv('CANARY_ACCOUNT_TRAP_URL', 'http://alert-stub.test/web-bug');
@@ -487,7 +476,7 @@ describe('POST /api/auth/login: honeypot and account trap', () => {
     expect(trappedText).toBe(unknownText);
     expect(responseHeaders(trapped)).toStrictEqual(responseHeaders(unknown));
     expect(fetchStub).toHaveBeenCalledOnce();
-    expect(db.select().from(securityEvents).all()).toMatchObject([
+    expect(await db.select().from(securityEvents)).toMatchObject([
       {
         type: 'HONEYTOKEN_TRIGGERED',
         severity: 'CRITICAL',
@@ -496,9 +485,11 @@ describe('POST /api/auth/login: honeypot and account trap', () => {
       },
     ]);
     expect(
-      db.select().from(honeytokens).where(eq(honeytokens.id, 'account-trap-backup-admin')).get(),
+      (
+        await db.select().from(honeytokens).where(eq(honeytokens.id, 'account-trap-backup-admin'))
+      )[0],
     ).toMatchObject({ triggerCount: 1, lastTriggeredAt: T0 });
-    expect(db.select().from(users).where(eq(users.loginNormalized, 'backup_admin')).all()).toEqual(
+    expect(await db.select().from(users).where(eq(users.loginNormalized, 'backup_admin'))).toEqual(
       [],
     );
   });
@@ -536,7 +527,7 @@ describe('POST /api/auth/login: malformed requests', () => {
   ];
 
   it.each(bad)('rejects %s with 400 and the standard error shape', async (_, body) => {
-    addUser();
+    await addUser();
 
     const response = await post(body as string);
 
@@ -547,7 +538,7 @@ describe('POST /api/auth/login: malformed requests', () => {
     expect(response.headers.get('Cache-Control')).toBe('no-store');
     expect(response.headers.getSetCookie()).toHaveLength(0);
     // Rejected before any account lookup or password work.
-    expect(db.select().from(loginAttempts).all()).toHaveLength(0);
+    expect(await db.select().from(loginAttempts)).toHaveLength(0);
   });
 
   // A cross-site HTML form can only send these types without a CORS preflight. If they were read
@@ -560,7 +551,7 @@ describe('POST /api/auth/login: malformed requests', () => {
     ['text/json', 'text/json'],
     ['an empty Content-Type', ''],
   ])('refuses valid credentials sent as %s', async (_, contentType) => {
-    addUser();
+    await addUser();
 
     const response = await post(
       { login: 'employee1', password: PASSWORD },
@@ -575,8 +566,8 @@ describe('POST /api/auth/login: malformed requests', () => {
       },
     });
     expect(response.headers.getSetCookie()).toHaveLength(0);
-    expect(db.select().from(loginAttempts).all()).toHaveLength(0);
-    expect(db.select().from(sessions).all()).toHaveLength(0);
+    expect(await db.select().from(loginAttempts)).toHaveLength(0);
+    expect(await db.select().from(sessions)).toHaveLength(0);
   });
 
   it.each([
@@ -584,7 +575,7 @@ describe('POST /api/auth/login: malformed requests', () => {
     'Application/JSON',
     'application/json ; charset=utf-8',
   ])('still accepts the JSON media type written as %j', async (contentType) => {
-    addUser();
+    await addUser();
 
     const response = await post(
       { login: 'employee1', password: PASSWORD },
@@ -598,32 +589,30 @@ describe('POST /api/auth/login: malformed requests', () => {
     ['a foreign Origin', { origin: 'https://evil.example' }],
     ['no Origin or Referer', { origin: '' }],
   ])('refuses login CSRF from %s before looking up the account', async (_, headers) => {
-    addUser();
+    await addUser();
 
     const response = await post({ login: 'employee1', password: PASSWORD }, headers);
 
     expect(response.status).toBe(403);
     expect((await response.json()).error.code).toBe('CSRF_ORIGIN_MISMATCH');
-    expect(db.select().from(loginAttempts).all()).toHaveLength(0);
-    expect(db.select().from(sessions).all()).toHaveLength(0);
+    expect(await db.select().from(loginAttempts)).toHaveLength(0);
+    expect(await db.select().from(sessions)).toHaveLength(0);
   });
 });
 
 describe('POST /api/auth/login: ordered guard limits', () => {
   it('answers a throttled attempt with 429 and Retry-After, even for correct credentials', async () => {
-    db.insert(loginAttempts)
-      .values(
-        Array.from({ length: 20 }, (_, index) => ({
-          loginNormalized: `login-${index}`,
-          ipKey: 'unknown',
-          kind: 'CREDENTIAL' as const,
-          outcome: 'FAILED' as const,
-          occurredAt: new Date(T0.getTime() - 858_000),
-          resolvedAt: new Date(T0.getTime() - 858_000),
-        })),
-      )
-      .run();
-    addUser();
+    await db.insert(loginAttempts).values(
+      Array.from({ length: 20 }, (_, index) => ({
+        loginNormalized: `login-${index}`,
+        ipKey: 'unknown',
+        kind: 'CREDENTIAL' as const,
+        outcome: 'FAILED' as const,
+        occurredAt: new Date(T0.getTime() - 858_000),
+        resolvedAt: new Date(T0.getTime() - 858_000),
+      })),
+    );
+    await addUser();
 
     const response = await loginAs('employee1');
 
@@ -649,7 +638,7 @@ describe('POST /api/auth/login: ordered guard limits', () => {
     vi.stubEnv('TRUST_PROXY', 'false');
     await post({ login: 'Employee1', password: PASSWORD }, forwarded);
 
-    expect(db.select({ ipKey: loginAttempts.ipKey }).from(loginAttempts).all()).toStrictEqual([
+    expect(await db.select({ ipKey: loginAttempts.ipKey }).from(loginAttempts)).toStrictEqual([
       { ipKey: '203.0.113.7' },
       { ipKey: 'unknown' },
       { ipKey: 'unknown' },
@@ -658,18 +647,16 @@ describe('POST /api/auth/login: ordered guard limits', () => {
 
   it('SEC-55: the 21st failed attempt across distinct logins is IP-blocked and another address is unaffected', async () => {
     vi.stubEnv('TRUST_PROXY', 'true');
-    db.insert(loginAttempts)
-      .values(
-        Array.from({ length: 20 }, (_, index) => ({
-          loginNormalized: `spray-${index}`,
-          ipKey: '203.0.113.7',
-          kind: 'CREDENTIAL' as const,
-          outcome: 'FAILED' as const,
-          occurredAt: T0,
-          resolvedAt: T0,
-        })),
-      )
-      .run();
+    await db.insert(loginAttempts).values(
+      Array.from({ length: 20 }, (_, index) => ({
+        loginNormalized: `spray-${index}`,
+        ipKey: '203.0.113.7',
+        kind: 'CREDENTIAL' as const,
+        outcome: 'FAILED' as const,
+        occurredAt: T0,
+        resolvedAt: T0,
+      })),
+    );
 
     const blocked = await post(
       { login: 'spray-20', password: 'wrong' },
@@ -687,18 +674,16 @@ describe('POST /api/auth/login: ordered guard limits', () => {
 
   it('SEC-56: rotating the forged leftmost X-Forwarded-For value does not evade a trusted proxy key', async () => {
     vi.stubEnv('TRUST_PROXY', 'true');
-    db.insert(loginAttempts)
-      .values(
-        Array.from({ length: 19 }, (_, index) => ({
-          loginNormalized: `spray-${index}`,
-          ipKey: '203.0.113.7',
-          kind: 'CREDENTIAL' as const,
-          outcome: 'FAILED' as const,
-          occurredAt: T0,
-          resolvedAt: T0,
-        })),
-      )
-      .run();
+    await db.insert(loginAttempts).values(
+      Array.from({ length: 19 }, (_, index) => ({
+        loginNormalized: `spray-${index}`,
+        ipKey: '203.0.113.7',
+        kind: 'CREDENTIAL' as const,
+        outcome: 'FAILED' as const,
+        occurredAt: T0,
+        resolvedAt: T0,
+      })),
+    );
 
     expect(
       (
@@ -718,27 +703,23 @@ describe('POST /api/auth/login: ordered guard limits', () => {
   });
 
   it('SEC-57: the eighth distinct failed login raises one spraying event in the bucket', async () => {
-    db.insert(loginAttempts)
-      .values(
-        Array.from({ length: 7 }, (_, index) => ({
-          loginNormalized: `spray-${index}`,
-          ipKey: 'unknown',
-          kind: 'CREDENTIAL' as const,
-          outcome: 'FAILED' as const,
-          occurredAt: T0,
-          resolvedAt: T0,
-        })),
-      )
-      .run();
+    await db.insert(loginAttempts).values(
+      Array.from({ length: 7 }, (_, index) => ({
+        loginNormalized: `spray-${index}`,
+        ipKey: 'unknown',
+        kind: 'CREDENTIAL' as const,
+        outcome: 'FAILED' as const,
+        occurredAt: T0,
+        resolvedAt: T0,
+      })),
+    );
 
     expect((await loginAs('spray-7', 'wrong')).status).toBe(401);
     expect((await loginAs('spray-8', 'wrong')).status).toBe(401);
 
-    const spraying = db
-      .select()
-      .from(securityEvents)
-      .all()
-      .filter((event) => event.type === 'PASSWORD_SPRAYING_SUSPECTED');
+    const spraying = (await db.select().from(securityEvents)).filter(
+      (event) => event.type === 'PASSWORD_SPRAYING_SUSPECTED',
+    );
     expect(spraying).toHaveLength(1);
     expect(JSON.parse(spraying[0]?.details ?? '{}')).toStrictEqual({
       distinctLogins: 8,
@@ -747,7 +728,7 @@ describe('POST /api/auth/login: ordered guard limits', () => {
   });
 
   it('SEC-34: the fifth failure is the same account-lock response for an existing and unknown login', async () => {
-    addUser();
+    await addUser();
 
     const fifthResponse = async (login: string) => {
       const responses: Response[] = [];
@@ -787,8 +768,8 @@ describe('POST /api/auth/login: logging', () => {
   const SECRET = 'log-canary-Pa55word-4471';
 
   async function attemptsAndLogs() {
-    addUser({ passwordHash: await hashPassword(SECRET) });
-    addUser({ login: 'blocked', isBlocked: true, passwordHash: await hashPassword(SECRET) });
+    await addUser({ passwordHash: await hashPassword(SECRET) });
+    await addUser({ login: 'blocked', isBlocked: true, passwordHash: await hashPassword(SECRET) });
     const output = captureOutput();
     const responses = [
       await loginAs('employee1', SECRET), // success
@@ -838,7 +819,7 @@ describe('POST /api/auth/login: logging', () => {
     vi.spyOn(ipStage, 'run').mockImplementation(() => {
       throw new Error(`database exploded: params ${SECRET} $argon2id$v=19$leaked-hash`);
     });
-    addUser();
+    await addUser();
     const output = captureOutput();
 
     const response = await loginAs('employee1', SECRET);

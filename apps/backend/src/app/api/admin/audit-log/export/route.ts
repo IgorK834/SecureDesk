@@ -11,5 +11,5 @@ export const POST = defineRoute({
   name: 'admin.audit_log.export',
   auth: { stages: ['FULLY_AUTHENTICATED'], permission: PERMISSIONS.AUDIT_LOG_EXPORT },
   body: AuditExportBody,
-  handler: ({ body, audit }) => exportAuditEntries(db, body, audit),
+  handler: async ({ body, audit }) => await exportAuditEntries(db, body, audit),
 });

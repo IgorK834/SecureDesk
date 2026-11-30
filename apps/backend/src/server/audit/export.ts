@@ -80,14 +80,13 @@ function streamEntries(
     start(controller) {
       if (format === 'csv') controller.enqueue(encoder.encode(COLUMNS.join(',') + '\r\n'));
     },
-    pull(controller) {
-      const batch = db
+    async pull(controller) {
+      const batch = await db
         .select()
         .from(auditLog)
         .where(and(where, gt(auditLog.seq, cursor)))
         .orderBy(asc(auditLog.seq))
-        .limit(BATCH_SIZE)
-        .all();
+        .limit(BATCH_SIZE);
       if (batch.length === 0) {
         controller.close();
         return;
@@ -107,15 +106,15 @@ function streamEntries(
   });
 }
 
-export function exportAuditEntries(
+export async function exportAuditEntries(
   db: AppDb,
   { format, ...filters }: AuditExportRequest,
   audit: AuditContext,
-): Response {
+): Promise<Response> {
   const limit = exportLimit();
-  const lastSeq = db.transaction(
-    (tx) => {
-      const { rowCount, firstSeq, lastSeq } = tx
+  const lastSeq = await db.transaction(async (tx) => {
+    const { rowCount, firstSeq, lastSeq } = (
+      await tx
         .select({
           rowCount: count(),
           firstSeq: min(auditLog.seq),
@@ -123,19 +122,17 @@ export function exportAuditEntries(
         })
         .from(auditLog)
         .where(auditFilter(filters))
-        .get()!;
-      if (rowCount > limit) {
-        throw new ApiError(400, 'EXPORT_TOO_LARGE', 'Zakres eksportu jest zbyt duży. Zawęź filtry');
-      }
-      audit.record(tx, {
-        action: 'AUDIT_LOG_EXPORTED',
-        outcome: 'SUCCESS',
-        details: { filters, format, rowCount, firstSeq, lastSeq },
-      });
-      return lastSeq ?? 0;
-    },
-    { behavior: 'immediate' },
-  );
+    )[0]!;
+    if (rowCount > limit) {
+      throw new ApiError(400, 'EXPORT_TOO_LARGE', 'Zakres eksportu jest zbyt duży. Zawęź filtry');
+    }
+    await audit.record(tx, {
+      action: 'AUDIT_LOG_EXPORTED',
+      outcome: 'SUCCESS',
+      details: { filters, format, rowCount, firstSeq, lastSeq },
+    });
+    return lastSeq ?? 0;
+  });
 
   const timestamp = clock.now().toISOString().replaceAll(':', '-');
   return new Response(streamEntries(db, filters, format, lastSeq), {

@@ -16,8 +16,8 @@ const fakeClock = new FakeClock(T0);
 setUpSharedTestDb();
 let ids: Record<string, string>;
 
-beforeEach(() => {
-  ids = seedWorld(db);
+beforeEach(async () => {
+  ids = await seedWorld(db);
   fakeClock.set(T0);
   fakeClock.install();
   clearAlertDispatchers();
@@ -30,9 +30,9 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-const asUser = (login?: string): ApiClient => {
+const asUser = async (login?: string): Promise<ApiClient> => {
   const client = createApiClient();
-  if (login) client.signIn(signInAs(db, ids[login] as string));
+  if (login) client.signIn(await signInAs(db, ids[login] as string));
   return client;
 };
 const list = (client: ApiClient, query = '') =>
@@ -42,8 +42,8 @@ const acknowledge = (client: ApiClient, id: string) =>
     params: { id },
   });
 
-function add(type: 'ACCOUNT_LOCKED' | 'HONEYTOKEN_TRIGGERED', requestId: string) {
-  return recordSecurityEvent(
+async function add(type: 'ACCOUNT_LOCKED' | 'HONEYTOKEN_TRIGGERED', requestId: string) {
+  return (await recordSecurityEvent(
     db,
     type === 'ACCOUNT_LOCKED'
       ? {
@@ -58,15 +58,15 @@ function add(type: 'ACCOUNT_LOCKED' | 'HONEYTOKEN_TRIGGERED', requestId: string)
           ipKey: '198.51.100.11',
           details: { trapKind: 'ACCOUNT_TRAP' },
         },
-  ) as string;
+  )) as string;
 }
 
 describe('GET /api/admin/security-events', () => {
   it('SEC-58 lists newest first and filters with a strict bounded query', async () => {
-    const older = add('ACCOUNT_LOCKED', 'older');
+    const older = await add('ACCOUNT_LOCKED', 'older');
     fakeClock.advance(1_000);
-    const newer = add('HONEYTOKEN_TRIGGERED', 'newer');
-    const admin = asUser('ADMIN');
+    const newer = await add('HONEYTOKEN_TRIGGERED', 'newer');
+    const admin = await asUser('ADMIN');
 
     const all = await list(admin, '?page=1&pageSize=100');
     expect(all.status).toBe(200);
@@ -98,12 +98,12 @@ describe('GET /api/admin/security-events', () => {
   });
 
   it('exposes total for the unacknowledged CRITICAL banner even with pageSize one', async () => {
-    add('HONEYTOKEN_TRIGGERED', 'critical-1');
+    await add('HONEYTOKEN_TRIGGERED', 'critical-1');
     fakeClock.advance(1);
-    add('HONEYTOKEN_TRIGGERED', 'critical-2');
+    await add('HONEYTOKEN_TRIGGERED', 'critical-2');
 
     const response = await list(
-      asUser('ADMIN'),
+      await asUser('ADMIN'),
       '?severity=CRITICAL&acknowledged=false&page=1&pageSize=1',
     );
 
@@ -111,29 +111,27 @@ describe('GET /api/admin/security-events', () => {
   });
 
   it.each(['manager1', 'employee1', 'guest1'])('%s receives 403', async (login) => {
-    expect((await list(asUser(login))).status).toBe(403);
+    expect((await list(await asUser(login))).status).toBe(403);
   });
 
   it('answers anonymous callers with 401', async () => {
-    expect((await list(asUser())).status).toBe(401);
+    expect((await list(await asUser())).status).toBe(401);
   });
 
   it('serializes only allowlisted fields and drops invalid stored details and raw attacker text', async () => {
-    db.insert(securityEvents)
-      .values({
-        id: '10101010-1010-4010-8010-101010101010',
-        type: 'ACCOUNT_LOCKED',
-        severity: 'WARNING',
-        occurredAt: T0,
-        ipKey: '198.51.100.12',
-        userAgent: 'credential-value-sentinel',
-        loginNormalized: 'private-login-sentinel',
-        details: JSON.stringify({ password: 'credential-value-sentinel' }),
-        requestId: 'request-safe',
-      })
-      .run();
+    await db.insert(securityEvents).values({
+      id: '10101010-1010-4010-8010-101010101010',
+      type: 'ACCOUNT_LOCKED',
+      severity: 'WARNING',
+      occurredAt: T0,
+      ipKey: '198.51.100.12',
+      userAgent: 'credential-value-sentinel',
+      loginNormalized: 'private-login-sentinel',
+      details: JSON.stringify({ password: 'credential-value-sentinel' }),
+      requestId: 'request-safe',
+    });
 
-    const response = await list(asUser('ADMIN'));
+    const response = await list(await asUser('ADMIN'));
     const text = await response.text();
     const page = JSON.parse(text) as { items: Record<string, unknown>[] };
     expect(text).not.toMatch(/credential-value-sentinel|private-login-sentinel/);
@@ -164,9 +162,9 @@ describe('GET /api/admin/security-events', () => {
 
 describe('POST /api/admin/security-events/:id/acknowledge', () => {
   it('is idempotent, records the first administrator and time, and preserves details byte-for-byte', async () => {
-    const id = add('HONEYTOKEN_TRIGGERED', 'ack-me');
-    const before = db.select().from(securityEvents).where(eq(securityEvents.id, id)).get();
-    const admin = asUser('ADMIN');
+    const id = await add('HONEYTOKEN_TRIGGERED', 'ack-me');
+    const before = (await db.select().from(securityEvents).where(eq(securityEvents.id, id)))[0];
+    const admin = await asUser('ADMIN');
 
     const first = await acknowledge(admin, id);
     fakeClock.advance(60_000);
@@ -180,19 +178,19 @@ describe('POST /api/admin/security-events/:id/acknowledge', () => {
       acknowledgedBy: ids['ADMIN'],
     });
     expect(await second.json()).toMatchObject({ acknowledgedAt: T0.toISOString() });
-    const after = db.select().from(securityEvents).where(eq(securityEvents.id, id)).get();
+    const after = (await db.select().from(securityEvents).where(eq(securityEvents.id, id)))[0];
     expect(after?.details).toBe(before?.details);
     expect(after?.acknowledgedAt).toEqual(T0);
     expect(after?.acknowledgedBy).toBe(ids['ADMIN']);
   });
 
   it('refuses other roles and missing or malformed ids', async () => {
-    const id = add('ACCOUNT_LOCKED', 'protected');
-    expect((await acknowledge(asUser('manager1'), id)).status).toBe(403);
-    expect((await acknowledge(asUser(), id)).status).toBe(401);
-    expect((await acknowledge(asUser('ADMIN'), 'not-a-uuid')).status).toBe(400);
+    const id = await add('ACCOUNT_LOCKED', 'protected');
+    expect((await acknowledge(await asUser('manager1'), id)).status).toBe(403);
+    expect((await acknowledge(await asUser(), id)).status).toBe(401);
+    expect((await acknowledge(await asUser('ADMIN'), 'not-a-uuid')).status).toBe(400);
     expect(
-      (await acknowledge(asUser('ADMIN'), '20202020-2020-4020-8020-202020202020')).status,
+      (await acknowledge(await asUser('ADMIN'), '20202020-2020-4020-8020-202020202020')).status,
     ).toBe(404);
   });
 });

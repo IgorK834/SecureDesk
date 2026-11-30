@@ -28,15 +28,15 @@ export interface AuditContext extends Readonly<AuditIdentity> {
     db: AppDb | AppTransaction,
     event: AuditEvent,
     policy?: 'refusal',
-  ): AuditLogRow | undefined;
+  ): Promise<AuditLogRow | undefined>;
 }
 
 function bindAudit(identity: AuditIdentity): AuditContext {
   return {
     ...identity,
-    record(db, { action, outcome, details, subject }, policy) {
+    async record(db, { action, outcome, details, subject }, policy) {
       try {
-        return appendAuditEntry(db, {
+        return await appendAuditEntry(db, {
           ...identity,
           action,
           outcome,

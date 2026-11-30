@@ -1,0 +1,156 @@
+name: securedesk-demo
+
+x-backend-env: &backend-env
+  AUDIT_ANCHOR_PATH: /data/audit/head-anchor.json
+  ALERT_FILE_PATH: /data/alerts/security-alerts.jsonl
+  APP_ORIGIN: http://localhost:8080
+  COOKIE_SECURE: 'false'
+  TRUST_PROXY: 'true'
+  TRUSTED_PROXY_HOPS: '1'
+  CAPTCHA_LOGIN_PROVIDER: internal
+  CAPTCHA_PASSWORD_CHANGE_PROVIDER: internal
+
+x-hardened: &hardened
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  tmpfs: [/tmp]
+
+x-db-tools: &db-tools
+  <<: *hardened
+  build:
+    context: .
+    dockerfile: apps/backend/Dockerfile
+    target: db-tools
+  image: securedesk-db-tools:local
+  environment: *backend-env
+  env_file:
+    - path: .env.compose
+      required: false
+  volumes: [audit-data:/data/audit, migrator-secrets:/migrator-secrets:ro]
+
+services:
+  init:
+    <<: *db-tools
+    command: ['node', 'deploy/containers/init-demo-secrets.mjs']
+    volumes:
+      [
+        postgres-secrets:/postgres-secrets,
+        app-secrets:/app-secrets,
+        migrator-secrets:/migrator-secrets,
+      ]
+  postgres:
+    image: postgres:17-alpine
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    environment:
+      POSTGRES_DB: securedesk
+      POSTGRES_USER: postgres
+    entrypoint:
+      [
+        'sh',
+        '-ec',
+        'set -a; . /postgres-secrets/roles.env; set +a; exec docker-entrypoint.sh postgres',
+      ]
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - postgres-secrets:/postgres-secrets:ro
+      - ./deploy/helm/securedesk/charts/postgresql/files/init.sh:/docker-entrypoint-initdb.d/01-roles.sh:ro
+    healthcheck:
+      test: ['CMD', 'pg_isready', '-h', '127.0.0.1', '-U', 'postgres', '-d', 'securedesk']
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  migrate:
+    <<: *db-tools
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command:
+      ['sh', '-ec', 'set -a; . /migrator-secrets/database.env; set +a; exec npm run db:migrate']
+  seed:
+    <<: *db-tools
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      <<: *backend-env
+      NODE_ENV: development
+    command: ['sh', '-ec', 'set -a; . /migrator-secrets/database.env; set +a; exec npm run db:seed']
+    volumes:
+      [
+        audit-data:/data/audit,
+        migrator-secrets:/migrator-secrets:ro,
+        demo-credentials:/app/apps/backend/.local,
+      ]
+  backend:
+    <<: *hardened
+    build:
+      context: .
+      dockerfile: apps/backend/Dockerfile
+    image: securedesk-backend:local
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+    env_file:
+      - path: .env.compose
+        required: false
+    environment: *backend-env
+    volumes: [audit-data:/data/audit, alerts-data:/data/alerts, app-secrets:/app-secrets:ro]
+  frontend:
+    <<: *hardened
+    build:
+      context: .
+      dockerfile: apps/frontend/Dockerfile
+    image: securedesk-frontend:local
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports: ['127.0.0.1:${SECUREDESK_HTTP_PORT:-8080}:8080']
+  redis:
+    profiles: [database]
+    image: redis:7-alpine
+    command: ['redis-server', '--save', '', '--appendonly', 'no']
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 12
+  loki:
+    extends:
+      file: docker-compose.observability.yml
+      service: loki
+    profiles: [observability]
+  grafana:
+    extends:
+      file: docker-compose.observability.yml
+      service: grafana
+    profiles: [observability]
+  idp:
+    profiles: [idp]
+    image: quay.io/keycloak/keycloak:26.6
+    command: ['start-dev']
+    cap_drop: [ALL]
+    ports: ['127.0.0.1:8081:8080']
+  mail:
+    profiles: [mail]
+    image: axllent/mailpit:v1.29
+    cap_drop: [ALL]
+    ports: ['127.0.0.1:8025:8025']
+  av:
+    profiles: [av]
+    image: clamav/clamav:1.4
+    volumes: [virus-definitions:/var/lib/clamav]
+
+volumes:
+  audit-data:
+  alerts-data:
+  app-secrets:
+  migrator-secrets:
+  postgres-secrets:
+  demo-credentials:
+  postgres-data:
+  loki-data:
+  grafana-data:
+  virus-definitions:

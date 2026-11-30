@@ -1,3 +1,8 @@
+import { afterEach } from 'vitest';
+import { cleanTestDatabases } from './postgres';
+
+afterEach(cleanTestDatabases);
+
 // Runs before every test file, so the results do not depend on what a developer's shell has
 // loaded from `.env`. `.env.example` sets NODE_ENV=development and COOKIE_SECURE=false, and with
 // those two exported hundreds of tests fail: Vitest keeps an existing NODE_ENV instead of using

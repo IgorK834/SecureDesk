@@ -19,8 +19,8 @@ export const dynamic = 'force-dynamic';
 export const GET = defineRoute({
   name: 'auth.me',
   auth: { stages: AUTH_STAGES },
-  handler: ({ session: { session, user, permissions } }) => {
-    const { minPasswordLength, rejectPersonalDataInPassword } = readSecuritySettings(db);
+  handler: async ({ session: { session, user, permissions } }) => {
+    const { minPasswordLength, rejectPersonalDataInPassword } = await readSecuritySettings(db);
     return NextResponse.json(
       {
         user: toProfile(user),

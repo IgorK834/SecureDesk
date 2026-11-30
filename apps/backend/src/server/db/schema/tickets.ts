@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { sql } from 'drizzle-orm';
-import { check, index, integer, sqliteTable, text } from 'drizzle-orm/sqlite-core';
+import { check, index, pgTable, text, timestamp, uuid } from 'drizzle-orm/pg-core';
 import { clock } from '../../time/clock';
 import { users } from './users';
 
@@ -18,23 +18,23 @@ export type TicketStatus = (typeof TICKET_STATUSES)[number];
  *
  * Users are soft-deleted, never removed, so both foreign keys always point at a real row.
  */
-export const tickets = sqliteTable(
+export const tickets = pgTable(
   'tickets',
   {
-    id: text('id')
+    id: uuid('id')
       .primaryKey()
       .$defaultFn(() => randomUUID()),
     title: text('title').notNull(),
     description: text('description').notNull(),
     status: text('status', { enum: TICKET_STATUSES }).notNull().default('OPEN'),
-    createdByUserId: text('created_by_user_id')
+    createdByUserId: uuid('created_by_user_id')
       .notNull()
       .references(() => users.id),
-    assignedToUserId: text('assigned_to_user_id').references(() => users.id),
-    createdAt: integer('created_at', { mode: 'timestamp_ms' })
+    assignedToUserId: uuid('assigned_to_user_id').references(() => users.id),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' })
       .notNull()
       .$defaultFn(() => clock.now()),
-    updatedAt: integer('updated_at', { mode: 'timestamp_ms' })
+    updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' })
       .notNull()
       .$defaultFn(() => clock.now())
       .$onUpdateFn(() => clock.now()),

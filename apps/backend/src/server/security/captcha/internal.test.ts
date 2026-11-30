@@ -11,26 +11,26 @@ const T0 = new Date('2026-11-04T12:00:00.000Z');
 const IP = '203.0.113.7';
 const env = { CAPTCHA_HMAC_SECRET: 'unit-test-hmac-secret' };
 
-function issue() {
-  const db = createMigratedDb();
-  const challenge = issueInternalChallenge(db, { purpose: 'login', ipKey: IP, now: T0 }, env);
+async function issue() {
+  const db = await createMigratedDb();
+  const challenge = await issueInternalChallenge(db, { purpose: 'login', ipKey: IP, now: T0 }, env);
   const provider = new InternalCaptchaProvider(db, env);
   return { db, challenge, provider };
 }
 
-const proof = (challenge: ReturnType<typeof issue>['challenge'], answer: string) => ({
+const proof = (challenge: Awaited<ReturnType<typeof issue>>['challenge'], answer: string) => ({
   challengeId: challenge.publicChallenge.challengeId,
   answer,
 });
 
 describe('InternalCaptchaProvider', () => {
-  it('stores only an HMAC and renders glyph outlines without plaintext or text nodes', () => {
-    const { db, challenge } = issue();
+  it('stores only an HMAC and renders glyph outlines without plaintext or text nodes', async () => {
+    const { db, challenge } = await issue();
     const svg = Buffer.from(
       challenge.publicChallenge.image.split(',')[1] ?? '',
       'base64',
     ).toString();
-    const dump = JSON.stringify(db.select().from(captchaChallenges).all());
+    const dump = JSON.stringify(await db.select().from(captchaChallenges));
 
     expect(challenge.publicChallenge.instruction).toBe(INTERNAL_CAPTCHA_INSTRUCTION);
     expect(svg).toContain('<path');
@@ -38,11 +38,11 @@ describe('InternalCaptchaProvider', () => {
     expect(svg).not.toContain(challenge.source);
     expect(dump).not.toContain(challenge.source);
     expect(dump).not.toContain(challenge.expectedAnswer);
-    expect(db.select().from(captchaChallenges).get()?.answerMac).toMatch(/^[a-f0-9]{64}$/);
+    expect((await db.select().from(captchaChallenges))[0]?.answerMac).toMatch(/^[a-f0-9]{64}$/);
   });
 
   it('accepts the reversed string and refuses its second use (SEC-48)', async () => {
-    const { challenge, provider } = issue();
+    const { challenge, provider } = await issue();
     const context = { purpose: 'login' as const, ipKey: IP, now: T0 };
 
     await expect(
@@ -59,7 +59,7 @@ describe('InternalCaptchaProvider', () => {
   });
 
   it('rejects the original order and burns the challenge on that wrong first answer (SEC-46)', async () => {
-    const { challenge, provider } = issue();
+    const { challenge, provider } = await issue();
     const context = { purpose: 'login' as const, ipKey: IP, now: T0 };
 
     await expect(provider.verify(proof(challenge, challenge.source), context)).resolves.toEqual({
@@ -75,7 +75,7 @@ describe('InternalCaptchaProvider', () => {
   });
 
   it('passes at 119 seconds and expires at 121 seconds (SEC-47)', async () => {
-    const passing = issue();
+    const passing = await issue();
     await expect(
       passing.provider.verify(proof(passing.challenge, passing.challenge.expectedAnswer), {
         purpose: 'login',
@@ -84,7 +84,7 @@ describe('InternalCaptchaProvider', () => {
       }),
     ).resolves.toEqual({ ok: true });
 
-    const expired = issue();
+    const expired = await issue();
     await expect(
       expired.provider.verify(proof(expired.challenge, expired.challenge.expectedAnswer), {
         purpose: 'login',
@@ -95,7 +95,7 @@ describe('InternalCaptchaProvider', () => {
   });
 
   it('accepts the test answer only in test mode and still enforces one-time use', async () => {
-    const { db, challenge } = issue();
+    const { db, challenge } = await issue();
     const provider = new InternalCaptchaProvider(db, { ...env, CAPTCHA_TEST_MODE: 'true' });
     const context = { purpose: 'login' as const, ipKey: IP, now: T0 };
 
@@ -109,7 +109,7 @@ describe('InternalCaptchaProvider', () => {
   });
 
   it('distinguishes missing, unknown and expired proofs without accepting any', async () => {
-    const { challenge, provider } = issue();
+    const { challenge, provider } = await issue();
     const context = { purpose: 'login' as const, ipKey: IP, now: T0 };
 
     await expect(provider.verify(undefined, context)).resolves.toEqual({
@@ -118,6 +118,12 @@ describe('InternalCaptchaProvider', () => {
     });
     await expect(
       provider.verify({ challengeId: 'unknown', answer: 'ABC123' }, context),
+    ).resolves.toEqual({ ok: false, reason: 'INVALID' });
+    await expect(
+      provider.verify(
+        { challengeId: '00000000-0000-4000-8000-000000000099', answer: 'ABC123' },
+        context,
+      ),
     ).resolves.toEqual({ ok: false, reason: 'INVALID' });
     await expect(
       provider.verify(proof(challenge, challenge.expectedAnswer), {

@@ -74,7 +74,7 @@ beforeEach(async () => {
   fakeClock.install();
   // A freshly issued temporary password, exactly as the administrator would hand it over.
   temporary = await issueTemporaryCredential();
-  userId = insertUser(db, {
+  userId = await insertUser(db, {
     login: 'employee1',
     firstName: 'Jan',
     lastName: 'Kowalski',
@@ -92,18 +92,20 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-const open = (stage: AuthStage = 'INITIAL_PASSWORD_CHANGE') => createSession(db, userId, stage);
+const open = async (stage: AuthStage = 'INITIAL_PASSWORD_CHANGE') =>
+  await createSession(db, userId, stage);
 const cookieHeader = (token: string) => `${sessionCookieName()}=${token}`;
-const csrfFor = (token: string) => {
-  const session = db
-    .select()
-    .from(sessions)
-    .where(eq(sessions.tokenHash, hashSessionToken(token)))
-    .get();
+const csrfFor = async (token: string) => {
+  const session = (
+    await db
+      .select()
+      .from(sessions)
+      .where(eq(sessions.tokenHash, hashSessionToken(token)))
+  )[0];
   return session ? csrfTokenForSession(session.id) : undefined;
 };
 
-function post(
+async function post(
   handler: (request: NextRequest) => Promise<Response> | Response,
   path: string,
   token: string | undefined,
@@ -117,9 +119,9 @@ function post(
         'content-type': 'application/json',
         origin: 'http://localhost:3000',
         ...(token === undefined ? {} : { cookie: cookieHeader(token) }),
-        ...(token === undefined || csrfFor(token) === undefined
+        ...(token === undefined || (await csrfFor(token)) === undefined
           ? {}
-          : { 'x-xsrf-token': csrfFor(token) as string }),
+          : { 'x-xsrf-token': (await csrfFor(token)) as string }),
         ...headers,
       },
       body: typeof body === 'string' ? body : JSON.stringify(body),
@@ -127,11 +129,11 @@ function post(
   );
 }
 
-const changeInitial = (
+const changeInitial = async (
   token: string | undefined,
   body: unknown,
   headers: Record<string, string> = {},
-) => post(POST, '/api/auth/change-initial-password', token, body, headers);
+) => await post(POST, '/api/auth/change-initial-password', token, body, headers);
 
 const valid = (overrides: Record<string, unknown> = {}) => ({
   newPassword: NEW_PASSWORD,
@@ -149,8 +151,8 @@ const get = (
   );
 const whoAmI = (token: string) => get(me, '/api/auth/me', token);
 
-const logIn = (password: string) =>
-  post(login, '/api/auth/login', undefined, { login: 'employee1', password });
+const logIn = async (password: string) =>
+  await post(login, '/api/auth/login', undefined, { login: 'employee1', password });
 
 /** The value of the session cookie a response sets. */
 function cookieValue(response: Response): string {
@@ -172,17 +174,13 @@ const tickets = defineRoute({
 });
 
 /** Everything that holds a credential, whole rows: "unchanged" means byte-identical. */
-const credentials = () => ({
-  users: db.select().from(users).all(),
-  history: db.select().from(passwordHistory).all(),
+const credentials = async () => ({
+  users: await db.select().from(users),
+  history: await db.select().from(passwordHistory),
 });
-const userRow = () => db.select().from(users).where(eq(users.id, userId)).get();
-const liveSessions = () =>
-  db
-    .select()
-    .from(sessions)
-    .all()
-    .filter((row) => row.revokedAt === null);
+const userRow = async () => (await db.select().from(users).where(eq(users.id, userId)))[0];
+const liveSessions = async () =>
+  (await db.select().from(sessions)).filter((row) => row.revokedAt === null);
 
 describe('first login with a temporary password (SEC-04)', () => {
   it('opens a restricted INITIAL_PASSWORD_CHANGE session and tells the client a change is owed', async () => {
@@ -193,7 +191,9 @@ describe('first login with a temporary password (SEC-04)', () => {
       authStage: 'INITIAL_PASSWORD_CHANGE',
       mustChangePassword: true,
     });
-    expect(liveSessions().map((row) => row.authStage)).toStrictEqual(['INITIAL_PASSWORD_CHANGE']);
+    expect((await liveSessions()).map((row) => row.authStage)).toStrictEqual([
+      'INITIAL_PASSWORD_CHANGE',
+    ]);
   });
 });
 
@@ -222,8 +222,8 @@ describe('the restricted stage is enforced by the backend (SEC-05)', () => {
   });
 
   it('answers 403 AUTH_PASSWORD_CHANGE_REQUIRED to the ordinary password change, which needs a full session', async () => {
-    const { token } = open();
-    const before = credentials();
+    const { token } = await open();
+    const before = await credentials();
 
     const response = await post(changePassword, '/api/auth/change-password', token, {
       currentPassword: temporary.plaintext,
@@ -233,18 +233,18 @@ describe('the restricted stage is enforced by the backend (SEC-05)', () => {
 
     expect(response.status).toBe(403);
     expect(await response.text()).toBe(CHANGE_REQUIRED);
-    expect(credentials()).toStrictEqual(before);
+    expect(await credentials()).toStrictEqual(before);
   });
 
   it('still lets the user sign out', async () => {
-    const { token } = open();
+    const { token } = await open();
 
     expect((await post(logout, '/api/auth/logout', token, undefined)).status).toBe(204);
-    expect(resolveSession(db, token)).toBeNull();
+    expect(await resolveSession(db, token)).toBeNull();
   });
 
   it('grants normal access once the change is made', async () => {
-    const token = cookieValue(await changeInitial(open().token, valid()));
+    const token = cookieValue(await changeInitial((await open()).token, valid()));
 
     const response = await get(tickets, '/api/tickets', token);
 
@@ -258,36 +258,36 @@ describe('POST /api/auth/change-initial-password: who may call it', () => {
     ['a malformed token', 'not-a-token'],
     ['a token that was never issued', 'A'.repeat(43)],
   ])('answers 401 AUTH_REQUIRED for %s and changes nothing', async (_, token) => {
-    const before = credentials();
+    const before = await credentials();
 
     const response = await changeInitial(token, valid());
 
     expect(response.status).toBe(401);
     expect(await response.text()).toBe(NOT_SIGNED_IN);
     expect(response.headers.getSetCookie()).toHaveLength(0);
-    expect(credentials()).toStrictEqual(before);
+    expect(await credentials()).toStrictEqual(before);
   });
 
   it('answers 403 AUTH_FORBIDDEN to a fully authenticated session: there is nothing initial left to change', async () => {
-    const { token } = open('FULLY_AUTHENTICATED');
-    const before = credentials();
+    const { token } = await open('FULLY_AUTHENTICATED');
+    const before = await credentials();
 
     const response = await changeInitial(token, valid());
 
     expect(response.status).toBe(403);
     expect((await response.json()).error.code).toBe('AUTH_FORBIDDEN');
-    expect(credentials()).toStrictEqual(before);
+    expect(await credentials()).toStrictEqual(before);
   });
 
   it('answers 403 AUTH_PASSWORD_CHANGE_REQUIRED to an expired-password session, which has its own endpoint', async () => {
-    const { token } = open('PASSWORD_EXPIRED');
-    const before = credentials();
+    const { token } = await open('PASSWORD_EXPIRED');
+    const before = await credentials();
 
     const response = await changeInitial(token, valid());
 
     expect(response.status).toBe(403);
     expect(await response.text()).toBe(CHANGE_REQUIRED);
-    expect(credentials()).toStrictEqual(before);
+    expect(await credentials()).toStrictEqual(before);
   });
 
   it('checks the session before it looks at the body, so an anonymous caller learns nothing about validation', async () => {
@@ -297,8 +297,8 @@ describe('POST /api/auth/change-initial-password: who may call it', () => {
 
 describe('POST /api/auth/change-initial-password: validation', () => {
   it('rejects two different entries with a field error and leaves the account untouched', async () => {
-    const { token } = open();
-    const before = credentials();
+    const { token } = await open();
+    const before = await credentials();
 
     const response = await changeInitial(
       token,
@@ -314,9 +314,12 @@ describe('POST /api/auth/change-initial-password: validation', () => {
       },
     });
     expect(response.headers.getSetCookie()).toHaveLength(0);
-    expect(credentials()).toStrictEqual(before);
-    expect(userRow()).toMatchObject({ passwordHash: temporary.hash, mustChangePassword: true });
-    expect(resolveSession(db, token)?.session.authStage).toBe('INITIAL_PASSWORD_CHANGE');
+    expect(await credentials()).toStrictEqual(before);
+    expect(await userRow()).toMatchObject({
+      passwordHash: temporary.hash,
+      mustChangePassword: true,
+    });
+    expect((await resolveSession(db, token))?.session.authStage).toBe('INITIAL_PASSWORD_CHANGE');
   });
 
   it.each([
@@ -327,8 +330,8 @@ describe('POST /api/auth/change-initial-password: validation', () => {
   ])(
     'answers 400 PASSWORD_POLICY_VIOLATION with the violation code for %s',
     async (_, password, expected) => {
-      const { token } = open();
-      const before = credentials();
+      const { token } = await open();
+      const before = await credentials();
 
       const response = await changeInitial(
         token,
@@ -343,17 +346,17 @@ describe('POST /api/auth/change-initial-password: validation', () => {
           details: { violations: expected },
         },
       });
-      expect(credentials()).toStrictEqual(before);
-      expect(resolveSession(db, token)?.session.authStage).toBe('INITIAL_PASSWORD_CHANGE');
+      expect(await credentials()).toStrictEqual(before);
+      expect((await resolveSession(db, token))?.session.authStage).toBe('INITIAL_PASSWORD_CHANGE');
     },
   );
 
   it('applies the personal-data rule when the administrator turned it on, without echoing the profile', async () => {
-    db.insert(securitySettings).values({ id: 1, rejectPersonalDataInPassword: true }).run();
-    const before = credentials();
+    await db.insert(securitySettings).values({ id: 1, rejectPersonalDataInPassword: true });
+    const before = await credentials();
 
     const response = await changeInitial(
-      open().token,
+      (await open()).token,
       valid({ newPassword: 'MyJANpassphrase 2026', confirmNewPassword: 'MyJANpassphrase 2026' }),
     );
 
@@ -361,20 +364,20 @@ describe('POST /api/auth/change-initial-password: validation', () => {
     const text = await response.text();
     expect(JSON.parse(text).error.details).toStrictEqual({ violations: ['CONTAINS_FIRST_NAME'] });
     expect(text).not.toMatch(/jan|kowalski|employee1/i);
-    expect(credentials()).toStrictEqual(before);
+    expect(await credentials()).toStrictEqual(before);
   });
 
   it('refuses to keep the temporary password as the new one', async () => {
-    const before = credentials();
+    const before = await credentials();
 
     const response = await changeInitial(
-      open().token,
+      (await open()).token,
       valid({ newPassword: temporary.plaintext, confirmNewPassword: temporary.plaintext }),
     );
 
     expect(response.status).toBe(400);
     expect((await response.json()).error.code).toBe('PASSWORD_REUSED');
-    expect(credentials()).toStrictEqual(before);
+    expect(await credentials()).toStrictEqual(before);
   });
 
   const bad: [string, unknown][] = [
@@ -392,8 +395,8 @@ describe('POST /api/auth/change-initial-password: validation', () => {
   ];
 
   it.each(bad)('rejects %s with 400 VALIDATION_ERROR and changes nothing', async (_, body) => {
-    const { token } = open();
-    const before = credentials();
+    const { token } = await open();
+    const before = await credentials();
 
     const response = await changeInitial(token, body);
 
@@ -402,7 +405,7 @@ describe('POST /api/auth/change-initial-password: validation', () => {
       error: { code: 'VALIDATION_ERROR', message: 'Nieprawidłowe dane żądania' },
     });
     expect(response.headers.getSetCookie()).toHaveLength(0);
-    expect(credentials()).toStrictEqual(before);
+    expect(await credentials()).toStrictEqual(before);
   });
 
   it.each([
@@ -412,19 +415,21 @@ describe('POST /api/auth/change-initial-password: validation', () => {
   ])(
     'refuses valid input sent as %s, which a cross-site form could send',
     async (_, contentType) => {
-      const before = credentials();
+      const before = await credentials();
 
-      const response = await changeInitial(open().token, valid(), { 'content-type': contentType });
+      const response = await changeInitial((await open()).token, valid(), {
+        'content-type': contentType,
+      });
 
       expect(response.status).toBe(415);
-      expect(credentials()).toStrictEqual(before);
+      expect(await credentials()).toStrictEqual(before);
     },
   );
 });
 
 describe('POST /api/auth/change-initial-password: success', () => {
   it('answers 200 with the profile and the new stage, and a fresh cookie, without hash or token in the body', async () => {
-    const { token } = open();
+    const { token } = await open();
 
     const response = await changeInitial(token, valid());
     const text = await response.text();
@@ -458,9 +463,9 @@ describe('POST /api/auth/change-initial-password: success', () => {
   it('flips the account to normal access in one step: new hash, no more forced change, no deadline', async () => {
     fakeClock.advance(HOUR_MS);
 
-    await changeInitial(open().token, valid());
+    await changeInitial((await open()).token, valid());
 
-    const row = userRow();
+    const row = await userRow();
     expect(row?.passwordHash).toMatch(/^\$argon2id\$/);
     expect(row?.passwordHash).not.toBe(temporary.hash);
     expect(await verifyPassword(row?.passwordHash ?? '', NEW_PASSWORD)).toBe(true);
@@ -470,14 +475,14 @@ describe('POST /api/auth/change-initial-password: success', () => {
   });
 
   it('never records the temporary password in the history', async () => {
-    await changeInitial(open().token, valid());
+    await changeInitial((await open()).token, valid());
 
-    expect(db.select().from(passwordHistory).all()).toStrictEqual([]);
+    expect(await db.select().from(passwordHistory)).toStrictEqual([]);
   });
 
   it('rotates the session: the old cookie is dead, the new one is fully authenticated', async () => {
-    const used = open();
-    const otherDevice = open();
+    const used = await open();
+    const otherDevice = await open();
 
     const response = await changeInitial(used.token, valid());
 
@@ -492,11 +497,11 @@ describe('POST /api/auth/change-initial-password: success', () => {
       authStage: 'FULLY_AUTHENTICATED',
       mustChangePassword: false,
     });
-    expect(liveSessions()).toHaveLength(1);
+    expect(await liveSessions()).toHaveLength(1);
   });
 
   it('retires the temporary password for good: it no longer authenticates, the new one does', async () => {
-    await changeInitial(open().token, valid());
+    await changeInitial((await open()).token, valid());
 
     const old = await logIn(temporary.plaintext);
     expect(old.status).toBe(401);
@@ -510,7 +515,7 @@ describe('POST /api/auth/change-initial-password: success', () => {
   });
 
   it('has the new password count towards the history of the next ordinary change', async () => {
-    const token = cookieValue(await changeInitial(open().token, valid()));
+    const token = cookieValue(await changeInitial((await open()).token, valid()));
     fakeClock.advance(MINUTE_MS);
     const second = 'A second passphrase 22';
 
@@ -543,7 +548,7 @@ describe('POST /api/auth/change-initial-password: the 12-hour deadline', () => {
   it('answers 401 AUTH_TEMPORARY_PASSWORD_EXPIRED from exactly 12 hours and revokes the session', async () => {
     const token = await sessionOpenedBeforeTheDeadline();
     fakeClock.set(temporary.expiresAt);
-    const before = credentials();
+    const before = await credentials();
 
     const response = await changeInitial(token, valid());
 
@@ -552,10 +557,10 @@ describe('POST /api/auth/change-initial-password: the 12-hour deadline', () => {
       error: { code: 'AUTH_TEMPORARY_PASSWORD_EXPIRED', message: 'Hasło tymczasowe wygasło' },
     });
     expect(response.headers.getSetCookie()).toHaveLength(0);
-    expect(credentials()).toStrictEqual(before);
-    expect(resolveSession(db, token)).toBeNull();
+    expect(await credentials()).toStrictEqual(before);
+    expect(await resolveSession(db, token)).toBeNull();
     expect((await whoAmI(token)).status).toBe(401);
-    expect(liveSessions()).toHaveLength(0);
+    expect(await liveSessions()).toHaveLength(0);
   });
 
   it('still accepts the change one millisecond before the deadline', async () => {
@@ -570,16 +575,17 @@ describe('POST /api/auth/change-initial-password: the 12-hour deadline', () => {
 
 describe('POST /api/auth/change-initial-password: all or nothing', () => {
   it('rolls back the new hash, the flags and the revocations when the last step of the transaction fails', async () => {
-    const used = open();
-    const otherDevice = open();
-    const before = credentials();
+    const used = await open();
+    const otherDevice = await open();
+    const before = await credentials();
     let seenInsideTransaction: { hashChanged: boolean; mustChange: boolean } | undefined;
-    vi.mocked(createSession).mockImplementationOnce(() => {
+    vi.mocked(createSession).mockImplementationOnce(async (tx) => {
       // Prove the fault really comes after the update: here the transaction has already
       // replaced the hash and cleared the flag.
+      const [current] = await tx.select().from(users).where(eq(users.id, userId));
       seenInsideTransaction = {
-        hashChanged: userRow()?.passwordHash !== temporary.hash,
-        mustChange: userRow()?.mustChangePassword ?? true,
+        hashChanged: current?.passwordHash !== temporary.hash,
+        mustChange: current?.mustChangePassword ?? true,
       };
       throw new Error('injected failure before commit');
     });
@@ -590,20 +596,22 @@ describe('POST /api/auth/change-initial-password: all or nothing', () => {
     expect(response.status).toBe(500);
     expect((await response.json()).error.code).toBe('INTERNAL_ERROR');
     expect(response.headers.getSetCookie()).toHaveLength(0);
-    expect(credentials()).toStrictEqual(before);
-    expect(userRow()).toMatchObject({
+    expect(await credentials()).toStrictEqual(before);
+    expect(await userRow()).toMatchObject({
       passwordHash: temporary.hash,
       mustChangePassword: true,
       temporaryPasswordExpiresAt: temporary.expiresAt,
     });
-    expect(resolveSession(db, used.token)?.session.authStage).toBe('INITIAL_PASSWORD_CHANGE');
-    expect(resolveSession(db, otherDevice.token)).not.toBeNull();
+    expect((await resolveSession(db, used.token))?.session.authStage).toBe(
+      'INITIAL_PASSWORD_CHANGE',
+    );
+    expect(await resolveSession(db, otherDevice.token)).not.toBeNull();
     // The failure was not sticky: the same request now succeeds.
     expect((await changeInitial(used.token, valid())).status).toBe(200);
   });
 
   it('lets exactly one of two simultaneous requests with the same session win and answers the other 409', async () => {
-    const { token } = open();
+    const { token } = await open();
     const [a, b] = ['A first passphrase 11', 'A second passphrase 22'];
 
     const responses = await Promise.all([
@@ -624,20 +632,20 @@ describe('POST /api/auth/change-initial-password: all or nothing', () => {
     expect(refused?.headers.getSetCookie()).toHaveLength(0);
     // One consistent end state: the winner's password, normal access, one live session.
     const [winner, loser] = responses[0]?.status === 200 ? [a, b] : [b, a];
-    const row = userRow();
+    const row = await userRow();
     expect(await verifyPassword(row?.passwordHash ?? '', winner as string)).toBe(true);
     expect(await verifyPassword(row?.passwordHash ?? '', loser as string)).toBe(false);
     expect(row).toMatchObject({ mustChangePassword: false, temporaryPasswordExpiresAt: null });
-    expect(liveSessions().map((s) => s.authStage)).toStrictEqual(['FULLY_AUTHENTICATED']);
-    expect(db.select().from(passwordHistory).all()).toStrictEqual([]);
+    expect((await liveSessions()).map((s) => s.authStage)).toStrictEqual(['FULLY_AUTHENTICATED']);
+    expect(await db.select().from(passwordHistory)).toStrictEqual([]);
     expect((await logIn(winner as string)).status).toBe(200);
     expect((await logIn(loser as string)).status).toBe(401);
   });
 
   it('does not change the password again when the same request is repeated with the old cookie', async () => {
-    const { token } = open();
+    const { token } = await open();
     await changeInitial(token, valid());
-    const after = credentials();
+    const after = await credentials();
 
     const repeat = await changeInitial(
       token,
@@ -646,7 +654,7 @@ describe('POST /api/auth/change-initial-password: all or nothing', () => {
 
     // The session was rotated away, so the repeat is simply not signed in; nothing is rewritten.
     expect(repeat.status).toBe(401);
-    expect(credentials()).toStrictEqual(after);
+    expect(await credentials()).toStrictEqual(after);
   });
 });
 
@@ -654,7 +662,7 @@ describe('POST /api/auth/change-initial-password: logging', () => {
   const SECRET = 'log-canary-Pa55word-4471';
 
   it('never writes a password, hash or token to any log output, and only an event name and a request id', async () => {
-    const { token } = open();
+    const { token } = await open();
     const output = captureOutput();
 
     const responses = [

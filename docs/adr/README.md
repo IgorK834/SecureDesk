@@ -16,7 +16,7 @@ superseded record points at an existing successor. To add one, copy
 | [0007](0007-sqlite-as-the-database.md)                   | SQLite with Drizzle                               | superseded by 0010 |
 | [0008](0008-redis-fail-closed-policy.md)                 | Shared Redis state, security limiters fail closed | proposed           |
 | [0009](0009-api-keys-limited-to-ticket-scopes.md)        | API keys limited to ticket scopes                 | proposed           |
-| [0010](0010-postgresql-only.md)                          | PostgreSQL only, Testcontainers                   | proposed           |
+| [0010](0010-postgresql-only.md)                          | PostgreSQL with disposable test databases         | accepted           |
 | [0012](0012-webhook-ssrf-policy.md)                      | Webhook SSRF policy                               | proposed           |
 
 Numbers 0011, 0013 and 0014 are reserved by the Identity module backlog. The four proposed records

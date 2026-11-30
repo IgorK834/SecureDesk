@@ -1,0 +1,79 @@
+name: Container checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  postgres-import:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: securedesk_import_test
+          POSTGRES_PASSWORD: postgres
+        ports: ['5432/tcp']
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d securedesk_import_test"
+          --health-interval 2s --health-timeout 3s --health-retries 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - name: Verify SQLite to PostgreSQL migration and role restrictions
+        env:
+          POSTGRES_DB: securedesk_import_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          PGPASSWORD: postgres
+          PGHOST: 127.0.0.1
+          PGPORT: ${{ job.services.postgres.ports['5432'] }}
+        run: |
+          export SECUREDESK_MIGRATOR_PASSWORD=$(openssl rand -hex 32)
+          export SECUREDESK_APP_PASSWORD=$(openssl rand -hex 32)
+          sh deploy/helm/securedesk/charts/postgresql/files/init.sh
+          export PG_IMPORT_TEST_DATABASE_URL="postgresql://securedesk_migrator:$SECUREDESK_MIGRATOR_PASSWORD@$PGHOST:$PGPORT/$POSTGRES_DB"
+          export PG_IMPORT_TEST_APP_URL="postgresql://securedesk_app:$SECUREDESK_APP_PASSWORD@$PGHOST:$PGPORT/$POSTGRES_DB"
+          npx vitest run tests/integration/postgres-import.test.ts
+
+  containers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: apps/backend/Dockerfile
+      - uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: apps/frontend/Dockerfile
+      - run: docker compose -p securedesk-smoke up --build --wait --wait-timeout 120
+      - run: sh scripts/smoke-compose.sh securedesk-smoke
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: securedesk-backend:local
+          version: v0.76.2
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: securedesk-frontend:local
+          version: v0.76.2
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+      - if: always()
+        run: docker compose -p securedesk-smoke down --volumes

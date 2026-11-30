@@ -49,53 +49,49 @@ export function authenticateCanaryWebhook(
   }
 }
 
-export function receiveCanaryWebhook(
+export async function receiveCanaryWebhook(
   db: AppDb,
   body: z.output<typeof CanaryWebhookBody>,
   requestId: string,
-): void {
+): Promise<void> {
   if (body.memo === 'Congrats! The newly saved webhook works') return;
   const id = body.memo.slice('securedesk:'.length);
   const receipt = createHmac('sha256', process.env.CANARYTOKENS_WEBHOOK_SECRET!.trim())
     .update(canonicalDetails(body))
     .digest('hex');
   const now = clock.now();
-  const event = db.transaction(
-    (tx) => {
-      const trap = tx.select().from(honeytokens).where(eq(honeytokens.id, id)).get();
-      if (!trap?.enabled) throw new NotFoundError();
-      tx.delete(canaryWebhookReceipts)
-        .where(lte(canaryWebhookReceipts.receivedAt, now.getTime() - replayWindow))
-        .run();
-      const saved = tx
-        .insert(canaryWebhookReceipts)
-        .values({ digest: receipt, receivedAt: now.getTime() })
-        .onConflictDoNothing()
-        .run();
-      if (!saved.changes) return;
+  const event = await db.transaction(async (tx) => {
+    const trap = (await tx.select().from(honeytokens).where(eq(honeytokens.id, id)))[0];
+    if (!trap?.enabled) throw new NotFoundError();
+    await tx
+      .delete(canaryWebhookReceipts)
+      .where(lte(canaryWebhookReceipts.receivedAt, now.getTime() - replayWindow));
+    const saved = await tx
+      .insert(canaryWebhookReceipts)
+      .values({ digest: receipt, receivedAt: now.getTime() })
+      .onConflictDoNothing();
+    if (!saved.rowCount) return;
 
-      tx.update(honeytokens)
-        .set({
-          lastTriggeredAt: now,
-          triggerCount: sql`${honeytokens.triggerCount} + 1`,
-        })
-        .where(eq(honeytokens.id, id))
-        .run();
-      const details = { trapKind: trap.kind, source } as const;
-      systemAudit(requestId).record(tx, {
-        action: 'HONEYTOKEN_ALERT_RECEIVED',
-        outcome: 'SUCCESS',
-        details,
-      });
-      return stageSecurityEvent(tx, {
-        type: 'HONEYTOKEN_TRIGGERED',
-        details,
-        requestId,
-        honeytokenId: trap.id,
-        loginNormalized: trap.loginNormalized,
-      });
-    },
-    { behavior: 'immediate' },
-  );
-  event?.afterCommit(db);
+    await tx
+      .update(honeytokens)
+      .set({
+        lastTriggeredAt: now,
+        triggerCount: sql`${honeytokens.triggerCount} + 1`,
+      })
+      .where(eq(honeytokens.id, id));
+    const details = { trapKind: trap.kind, source } as const;
+    await systemAudit(requestId).record(tx, {
+      action: 'HONEYTOKEN_ALERT_RECEIVED',
+      outcome: 'SUCCESS',
+      details,
+    });
+    return await stageSecurityEvent(tx, {
+      type: 'HONEYTOKEN_TRIGGERED',
+      details,
+      requestId,
+      honeytokenId: trap.id,
+      loginNormalized: trap.loginNormalized,
+    });
+  });
+  await event?.afterCommit(db);
 }

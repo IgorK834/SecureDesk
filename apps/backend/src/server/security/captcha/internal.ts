@@ -1,6 +1,7 @@
 import { createHmac, randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
 import { and, count, eq, gt, isNull, lte } from 'drizzle-orm';
 import * as opentype from 'opentype.js';
+import { z } from 'zod';
 import type { AppDb } from '../../db/connection';
 import { captchaChallenges } from '../../db/schema';
 import { ATKINSON_HYPERLEGIBLE_BOLD_LATIN_WOFF_BASE64 } from './atkinson-hyperlegible-font';
@@ -16,6 +17,7 @@ export const INTERNAL_CAPTCHA_LENGTH = 6;
 export const INTERNAL_CAPTCHA_TTL_MS = 120_000;
 export const INTERNAL_CAPTCHA_GLOBAL_CAP = 1_000;
 export const INTERNAL_CAPTCHA_INSTRUCTION = 'Type the characters in reverse order';
+const challengeIdSchema = z.uuidv4();
 
 type Env = Readonly<Record<string, string | undefined>>;
 
@@ -101,11 +103,11 @@ export interface IssuedInternalChallenge {
 }
 
 /** Issues and stores one challenge; plaintext exists only in this stack frame and the test result. */
-export function issueInternalChallenge(
+export async function issueInternalChallenge(
   db: AppDb,
   input: { purpose: CaptchaPurpose; ipKey: string; now: Date },
   env: Env = process.env,
-): IssuedInternalChallenge {
+): Promise<IssuedInternalChallenge> {
   const secret = env.CAPTCHA_HMAC_SECRET?.trim();
   if (!secret) throw new Error('CAPTCHA_HMAC_SECRET is not configured.');
 
@@ -115,31 +117,27 @@ export function issueInternalChallenge(
   const expiresAt = new Date(input.now.getTime() + INTERNAL_CAPTCHA_TTL_MS);
   const mac = answerMac(secret, challengeId, expectedAnswer).toString('hex');
 
-  db.transaction(
-    (tx) => {
-      tx.delete(captchaChallenges).where(lte(captchaChallenges.expiresAt, input.now)).run();
-      const active = tx
+  await db.transaction(async (tx) => {
+    await tx.delete(captchaChallenges).where(lte(captchaChallenges.expiresAt, input.now));
+    const active = (
+      await tx
         .select({ total: count() })
         .from(captchaChallenges)
         .where(
           and(isNull(captchaChallenges.consumedAt), gt(captchaChallenges.expiresAt, input.now)),
         )
-        .get()?.total;
-      if ((active ?? 0) >= INTERNAL_CAPTCHA_GLOBAL_CAP) throw new InternalCaptchaCapacityError();
+    )[0]?.total;
+    if ((active ?? 0) >= INTERNAL_CAPTCHA_GLOBAL_CAP) throw new InternalCaptchaCapacityError();
 
-      tx.insert(captchaChallenges)
-        .values({
-          id: challengeId,
-          purpose: input.purpose,
-          answerMac: mac,
-          createdAt: input.now,
-          expiresAt,
-          ipKey: input.ipKey,
-        })
-        .run();
-    },
-    { behavior: 'immediate' },
-  );
+    await tx.insert(captchaChallenges).values({
+      id: challengeId,
+      purpose: input.purpose,
+      answerMac: mac,
+      createdAt: input.now,
+      expiresAt,
+      ipKey: input.ipKey,
+    });
+  });
 
   return {
     publicChallenge: {
@@ -171,8 +169,11 @@ export class InternalCaptchaProvider implements CaptchaProvider {
   ): Promise<CaptchaVerificationResult> {
     const supplied = normalizedAnswer(input);
     if (!supplied) return { ok: false, reason: 'MISSING' };
+    if (!challengeIdSchema.safeParse(supplied.challengeId).success) {
+      return { ok: false, reason: 'INVALID' };
+    }
 
-    const consumed = this.db
+    const consumed = await this.db
       .update(captchaChallenges)
       .set({ consumedAt: ctx.now })
       .where(
@@ -183,15 +184,15 @@ export class InternalCaptchaProvider implements CaptchaProvider {
           isNull(captchaChallenges.consumedAt),
           gt(captchaChallenges.expiresAt, ctx.now),
         ),
-      )
-      .run();
+      );
 
-    if (consumed.changes === 0) {
-      const row = this.db
-        .select()
-        .from(captchaChallenges)
-        .where(eq(captchaChallenges.id, supplied.challengeId))
-        .get();
+    if (consumed.rowCount === 0) {
+      const row = (
+        await this.db
+          .select()
+          .from(captchaChallenges)
+          .where(eq(captchaChallenges.id, supplied.challengeId))
+      )[0];
       let reason: CaptchaFailure = 'INVALID';
       if (row?.consumedAt) reason = 'DUPLICATE';
       else if (row && row.expiresAt <= ctx.now) reason = 'EXPIRED';
@@ -203,11 +204,12 @@ export class InternalCaptchaProvider implements CaptchaProvider {
     }
     const secret = this.env.CAPTCHA_HMAC_SECRET?.trim();
     if (!secret) return { ok: false, reason: 'UNAVAILABLE' };
-    const expected = this.db
-      .select({ answerMac: captchaChallenges.answerMac })
-      .from(captchaChallenges)
-      .where(eq(captchaChallenges.id, supplied.challengeId))
-      .get();
+    const expected = (
+      await this.db
+        .select({ answerMac: captchaChallenges.answerMac })
+        .from(captchaChallenges)
+        .where(eq(captchaChallenges.id, supplied.challengeId))
+    )[0];
     if (!expected) return { ok: false, reason: 'INVALID' };
 
     const candidate = answerMac(secret, supplied.challengeId, supplied.answer);

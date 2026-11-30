@@ -1,6 +1,5 @@
-import Database from 'better-sqlite3';
+import { withE2eDatabase } from './database';
 import { expect, test } from '@playwright/test';
-import { E2E_DATABASE_PATH } from './helpers';
 
 test('SEC-53: robots advertises the backup decoy and access records a critical event', async ({
   request,
@@ -27,20 +26,16 @@ test('SEC-53: robots advertises the backup decoy and access records a critical e
 
   await expect
     .poll(() => {
-      const database = new Database(E2E_DATABASE_PATH, { readonly: true });
-      try {
-        return database
-          .prepare(
-            `SELECT type, severity, honeytoken_id, alert_status
-               FROM security_events
-              WHERE type = 'DECOY_RESOURCE_ACCESSED'
-              ORDER BY occurred_at DESC
-              LIMIT 1`,
-          )
-          .get();
-      } finally {
-        database.close();
-      }
+      return withE2eDatabase(
+        async (client) =>
+          (
+            await client.query(
+              `SELECT type, severity, honeytoken_id, alert_status
+           FROM security_events WHERE type = 'DECOY_RESOURCE_ACCESSED'
+          ORDER BY occurred_at DESC LIMIT 1`,
+            )
+          ).rows[0],
+      );
     })
     .toEqual({
       type: 'DECOY_RESOURCE_ACCESSED',

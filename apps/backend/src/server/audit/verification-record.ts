@@ -6,17 +6,17 @@ import { verifyAuditChain, type AuditVerification } from './verify';
 import { intactVerificationDetails, tamperedVerificationDetails } from './verification-types';
 
 export async function verifyAndRecord(db: AppDb, audit: AuditContext) {
-  return recordVerification(db, audit, await verifyAuditChain(db));
+  return await recordVerification(db, audit, await verifyAuditChain(db));
 }
 
-export function recordVerification(
+export async function recordVerification(
   db: AppDb | AppTransaction,
   audit: AuditContext,
   result: AuditVerification,
 ) {
   const { checkedEntries, warnings } = result;
   const summary = { checkedEntries, warnings };
-  const recorded = audit.record(db, {
+  const recorded = await audit.record(db, {
     action: 'AUDIT_LOG_VERIFIED',
     outcome: result.status === 'INTACT' ? 'SUCCESS' : 'FAILURE',
     details:
@@ -25,22 +25,23 @@ export function recordVerification(
   return { ...result, verifiedAt: recorded!.occurredAt };
 }
 
-export function latestVerificationEntry(db: AppDb | AppTransaction) {
-  return db
-    .select({
-      details: auditLog.details,
-      outcome: auditLog.outcome,
-      verifiedAt: auditLog.occurredAt,
-    })
-    .from(auditLog)
-    .where(eq(auditLog.action, 'AUDIT_LOG_VERIFIED'))
-    .orderBy(desc(auditLog.seq))
-    .limit(1)
-    .get();
+export async function latestVerificationEntry(db: AppDb | AppTransaction) {
+  return (
+    await db
+      .select({
+        details: auditLog.details,
+        outcome: auditLog.outcome,
+        verifiedAt: auditLog.occurredAt,
+      })
+      .from(auditLog)
+      .where(eq(auditLog.action, 'AUDIT_LOG_VERIFIED'))
+      .orderBy(desc(auditLog.seq))
+      .limit(1)
+  )[0];
 }
 
-export function latestAuditVerification(db: AppDb) {
-  const latest = latestVerificationEntry(db);
+export async function latestAuditVerification(db: AppDb) {
+  const latest = await latestVerificationEntry(db);
   if (!latest) return { verification: null };
 
   const details: unknown = JSON.parse(latest.details);

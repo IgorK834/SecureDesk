@@ -7,7 +7,6 @@ import {
 } from '../../../../server/auth/password-service';
 import { db } from '../../../../server/db/client';
 import { defineRoute } from '../../../../server/http/route-handler';
-import { csrfCookie } from '../../../../server/security/csrf';
 import { logEvent } from '../../../../server/security/log-event';
 import { clock } from '../../../../server/time/clock';
 
@@ -69,7 +68,7 @@ export const POST = defineRoute({
       { headers: { 'Cache-Control': 'no-store' } },
     );
     response.cookies.set(sessionCookie(result.session.token, result.session.expiresAt));
-    response.cookies.set(csrfCookie(result.session.id, result.session.expiresAt));
+    response.cookies.set(result.session.csrf);
     return response;
   },
 });

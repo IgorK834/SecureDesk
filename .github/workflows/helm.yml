@@ -1,0 +1,36 @@
+name: Helm checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  helm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Lint and validate Kubernetes manifests
+        run: |
+          chart=deploy/helm/securedesk
+          archive="$RUNNER_TEMP/kubeconform.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/yannh/kubeconform/releases/download/v0.8.0/kubeconform-linux-amd64.tar.gz \
+            --output "$archive"
+          echo "9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883  $archive" | sha256sum --check
+          tar -xf "$archive" -C "$RUNNER_TEMP" kubeconform
+          helm lint "$chart"
+          helm template securedesk "$chart" --set ingress.enabled=true,postgresql.enabled=true,redis.enabled=true \
+            | "$RUNNER_TEMP/kubeconform" -strict -summary
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          cluster_name: securedesk
+      - run: docker compose -p securedesk-helm build
+      - run: sh scripts/smoke-helm.sh securedesk

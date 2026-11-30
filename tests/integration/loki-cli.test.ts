@@ -1,3 +1,4 @@
+import { createTestDb as createDb, databaseUrl } from '../helpers/postgres';
 import { execFile } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -6,13 +7,11 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { expect, it } from 'vitest';
 import { appendAuditEntry } from '../../apps/backend/src/server/audit/append';
-import { createDb } from '../../apps/backend/src/server/db/connection';
-import { runMigrations } from '../../apps/backend/src/server/db/migrate';
 
 it('SEC-95 sends a real audit:ship CLI run only to a local Loki stub and persists progress across processes', async () => {
   const folder = mkdtempSync(path.join(tmpdir(), 'securedesk-loki-cli-'));
   const file = path.join(folder, 'e2e.sqlite');
-  const db = createDb(file);
+  const db = await createDb(file);
   const delivered: { seq: number; action: string; prev_hash: string; entry_hash: string }[] = [];
   const paths: (string | undefined)[] = [];
   let available = false;
@@ -35,10 +34,9 @@ it('SEC-95 sends a real audit:ship CLI run only to a local Loki stub and persist
     const address = server.address();
     if (!address || typeof address === 'string') throw new Error('Expected a TCP address');
 
-    runMigrations(db);
-    db.transaction((tx) => {
+    await db.transaction(async (tx) => {
       for (let i = 0; i < 3; i++)
-        appendAuditEntry(tx, {
+        await appendAuditEntry(tx, {
           actorType: 'SYSTEM',
           requestId: 'loki-cli-fixture',
           action: 'AUTH_LOGIN_FAILURE',
@@ -51,7 +49,10 @@ it('SEC-95 sends a real audit:ship CLI run only to a local Loki stub and persist
       NODE_ENV: 'development',
       DATABASE_PATH: path.join(folder, 'dev.sqlite'),
       TEST_DATABASE_PATH: path.join(folder, 'test.sqlite'),
-      E2E_DATABASE_PATH: file,
+      DATABASE_URL: databaseUrl(
+        'DATABASE_URL',
+        new URL(db.$client.options.connectionString!).pathname.slice(1),
+      ),
       AUDIT_ANCHOR_PATH: '',
       LOKI_PUSH_URL: 'http://127.0.0.1:' + address.port,
     };
@@ -73,7 +74,7 @@ it('SEC-95 sends a real audit:ship CLI run only to a local Loki stub and persist
     expect(delivered[0]?.entry_hash).toBe(delivered[1]?.prev_hash);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    db.$client.close();
+    await db.$client.end();
     rmSync(folder, { recursive: true, force: true });
   }
 }, 25_000);

@@ -52,42 +52,46 @@ type CoverageDecision = {
   | { exemption: string; actions?: never }
 );
 
-const clientFor = (login: string, stage?: AuthStage) =>
-  createApiClient().signIn(signInAs(db, ids[login]!, stage));
-const admin = (options?: CallOptions): Sample => ({ client: clientFor('ADMIN'), options });
-const employee = (options?: CallOptions, stage?: AuthStage): Sample => ({
-  client: clientFor('employee1', stage),
+const clientFor = async (login: string, stage?: AuthStage) =>
+  createApiClient().signIn(await signInAs(db, ids[login]!, stage));
+const admin = async (options?: CallOptions): Promise<Sample> => ({
+  client: await clientFor('ADMIN'),
+  options,
+});
+const employee = async (options?: CallOptions, stage?: AuthStage): Promise<Sample> => ({
+  client: await clientFor('employee1', stage),
   options,
 });
 const userTarget = () => ({ id: ids.employee2! });
 
-function captcha(purpose: 'login' | 'change-password') {
-  const challenge = issueInternalChallenge(db, { purpose, ipKey: 'unknown', now: NOW });
+async function captcha(purpose: 'login' | 'change-password') {
+  const challenge = await issueInternalChallenge(db, { purpose, ipKey: 'unknown', now: NOW });
   return { challengeId: challenge.publicChallenge.challengeId, answer: challenge.expectedAnswer };
 }
 
 async function totpCode(enabled: boolean) {
   const secret = generateSecret();
-  db.update(users)
+  await db
+    .update(users)
     .set({
       totpSecretEncrypted: encryptTotpSecret(secret),
       totpEnabledAt: enabled ? NOW : null,
     })
-    .where(eq(users.id, ids.employee1!))
-    .run();
+    .where(eq(users.id, ids.employee1!));
   return generate({ secret, epoch: Math.floor(NOW.getTime() / 1000) });
 }
 
-function sampleTicket() {
-  return db
-    .insert(tickets)
-    .values({
-      title: 'A support ticket',
-      description: 'A synthetic fixture',
-      createdByUserId: ids.guest1!,
-    })
-    .returning({ id: tickets.id })
-    .get();
+async function sampleTicket() {
+  return (
+    await db
+      .insert(tickets)
+      .values({
+        title: 'A support ticket',
+        description: 'A synthetic fixture',
+        createdByUserId: ids.guest1!,
+      })
+      .returning({ id: tickets.id })
+  )[0];
 }
 
 const AUDIT_COVERAGE: Readonly<Record<string, CoverageDecision>> = {
@@ -103,76 +107,81 @@ const AUDIT_COVERAGE: Readonly<Record<string, CoverageDecision>> = {
   },
   'admin.audit_log.verify': {
     actions: ['AUDIT_LOG_VERIFIED'],
-    sample: () => admin(),
+    sample: async () => await admin(),
   },
   'admin.audit_log.export': {
     actions: ['AUDIT_LOG_EXPORTED'],
-    sample: () => admin({ json: { format: 'jsonl' } }),
+    sample: async () => await admin({ json: { format: 'jsonl' } }),
   },
   'admin.security_settings.update': {
     actions: ['SETTINGS_CHANGED'],
-    sample: () => admin({ json: { sessionIdleTimeoutMinutes: 20 } }),
+    sample: async () => await admin({ json: { sessionIdleTimeoutMinutes: 20 } }),
   },
   'admin.users.create': {
     actions: ['USER_CREATED'],
-    sample: () =>
-      admin({ json: { login: 'new.user', firstName: 'New', lastName: 'User', role: 'GUEST' } }),
+    sample: async () =>
+      await admin({
+        json: { login: 'new.user', firstName: 'New', lastName: 'User', role: 'GUEST' },
+      }),
   },
   'admin.users.update': {
     actions: ['USER_UPDATED', 'USER_ROLE_CHANGED'],
-    sample: () => admin({ params: userTarget(), json: { firstName: 'Changed', role: 'MANAGER' } }),
+    sample: async () =>
+      await admin({ params: userTarget(), json: { firstName: 'Changed', role: 'MANAGER' } }),
   },
   'admin.users.block': {
     actions: ['USER_BLOCKED'],
-    sample: () => admin({ params: userTarget() }),
+    sample: async () => await admin({ params: userTarget() }),
   },
   'admin.users.unblock': {
     actions: ['USER_UNBLOCKED'],
-    sample: () => {
-      db.update(users).set({ isBlocked: true }).where(eq(users.id, ids.employee2!)).run();
-      return admin({ params: userTarget() });
+    sample: async () => {
+      await db.update(users).set({ isBlocked: true }).where(eq(users.id, ids.employee2!));
+      return await admin({ params: userTarget() });
     },
   },
   'admin.users.delete': {
     actions: ['USER_DELETED'],
-    sample: () => admin({ params: userTarget() }),
+    sample: async () => await admin({ params: userTarget() }),
   },
   'admin.users.unlock': {
     actions: ['USER_UNLOCKED'],
-    sample: () => admin({ params: userTarget() }),
+    sample: async () => await admin({ params: userTarget() }),
   },
   'admin.users.reset_password': {
     actions: ['PASSWORD_RESET_BY_ADMIN'],
-    sample: () => admin({ params: userTarget(), json: {} }),
+    sample: async () => await admin({ params: userTarget(), json: {} }),
   },
   'admin.users.reset_totp': {
     actions: ['USER_TOTP_RESET'],
     sample: async () => {
       await totpCode(true);
-      return admin({ params: { id: ids.employee1! }, json: {} });
+      return await admin({ params: { id: ids.employee1! }, json: {} });
     },
   },
   'auth.login': {
     actions: ['AUTH_LOGIN_SUCCESS'],
-    sample: () => ({
+    sample: async () => ({
       client: createApiClient(),
-      options: { json: { login: 'employee1', password: PASSWORD, captcha: captcha('login') } },
+      options: {
+        json: { login: 'employee1', password: PASSWORD, captcha: await captcha('login') },
+      },
     }),
   },
   'auth.logout': {
     actions: ['AUTH_LOGOUT'],
-    sample: () => employee(),
+    sample: async () => await employee(),
   },
   'auth.change_initial_password': {
     actions: ['PASSWORD_CHANGED'],
-    sample: () => {
-      db.update(users).set({ mustChangePassword: true }).where(eq(users.id, ids.employee1!)).run();
-      return employee(
+    sample: async () => {
+      await db.update(users).set({ mustChangePassword: true }).where(eq(users.id, ids.employee1!));
+      return await employee(
         {
           json: {
             newPassword: NEW_PASSWORD,
             confirmNewPassword: NEW_PASSWORD,
-            captcha: captcha('change-password'),
+            captcha: await captcha('change-password'),
           },
         },
         'INITIAL_PASSWORD_CHANGE',
@@ -181,33 +190,33 @@ const AUDIT_COVERAGE: Readonly<Record<string, CoverageDecision>> = {
   },
   'auth.change_password': {
     actions: ['PASSWORD_CHANGED'],
-    sample: () =>
-      employee({
+    sample: async () =>
+      await employee({
         json: {
           currentPassword: PASSWORD,
           newPassword: NEW_PASSWORD,
           confirmNewPassword: NEW_PASSWORD,
-          captcha: captcha('change-password'),
+          captcha: await captcha('change-password'),
         },
       }),
   },
   'auth.totp.verify_enrollment': {
     actions: ['TOTP_ENROLLED'],
-    sample: async () => employee({ json: { code: await totpCode(false) } }),
+    sample: async () => await employee({ json: { code: await totpCode(false) } }),
   },
   'auth.totp.disable': {
     actions: ['TOTP_DISABLED'],
     sample: async () =>
-      employee({ json: { currentPassword: PASSWORD, code: await totpCode(true) } }),
+      await employee({ json: { currentPassword: PASSWORD, code: await totpCode(true) } }),
   },
   'auth.totp.challenge': {
     actions: ['AUTH_TOTP_CHALLENGE'],
-    sample: async () => employee({ json: { code: await totpCode(true) } }, 'TOTP_CHALLENGE'),
+    sample: async () => await employee({ json: { code: await totpCode(true) } }, 'TOTP_CHALLENGE'),
   },
   'auth.totp.enroll': {
     exemption:
       'Prepares a pending factor. The audit entry belongs to verification, which enables the factor.',
-    sample: () => employee({ json: {} }),
+    sample: async () => await employee({ json: {} }),
   },
   'captcha.challenge': {
     exemption:
@@ -217,45 +226,46 @@ const AUDIT_COVERAGE: Readonly<Record<string, CoverageDecision>> = {
   'admin.ip_blocks.clear': {
     exemption:
       'Clears a transient per-address throttle. Module 2 records who cleared which address in IP_BLOCK_CLEARED_BY_ADMIN.',
-    sample: () => admin({ params: { ipKey: '192.0.2.14' } }),
+    sample: async () => await admin({ params: { ipKey: '192.0.2.14' } }),
   },
   'admin.security_events.acknowledge': {
     exemption:
       'Triage metadata belongs to the Module 2 event itself, which stores the acknowledgement time and operator.',
-    sample: () => {
-      const event = db
-        .insert(securityEvents)
-        .values({
-          type: 'ACCOUNT_LOCKED',
-          severity: 'WARNING',
-          details: '{}',
-          requestId: 'fixture-acknowledge',
-        })
-        .returning({ id: securityEvents.id })
-        .get();
-      return admin({ params: event });
+    sample: async () => {
+      const event = (
+        await db
+          .insert(securityEvents)
+          .values({
+            type: 'ACCOUNT_LOCKED',
+            severity: 'WARNING',
+            details: '{}',
+            requestId: 'fixture-acknowledge',
+          })
+          .returning({ id: securityEvents.id })
+      )[0];
+      return await admin({ params: event });
     },
   },
   'admin.honeytokens.test': {
     exemption:
       'Sends a synthetic test alert and records HONEYTOKEN_TESTED in Module 2 without changing the trap.',
-    sample: () => admin({ params: { id: ACCOUNT_TRAP_ID } }),
+    sample: async () => await admin({ params: { id: ACCOUNT_TRAP_ID } }),
   },
   'tickets.create': {
     exemption:
       'Creates support content. The ticket row already stores its author and creation time.',
-    sample: () => ({
-      client: clientFor('guest1'),
+    sample: async () => ({
+      client: await clientFor('guest1'),
       options: { json: { title: 'Example', description: 'Fixture' } },
     }),
   },
   'tickets.assign': {
     exemption:
       'Assigns work within the ticket policy. Denials of access to a ticket are audited separately.',
-    sample: () => ({
-      client: clientFor('manager1'),
+    sample: async () => ({
+      client: await clientFor('manager1'),
       options: {
-        params: sampleTicket(),
+        params: await sampleTicket(),
         json: { assignedToUserId: ids.employee1! },
       },
     }),
@@ -263,10 +273,10 @@ const AUDIT_COVERAGE: Readonly<Record<string, CoverageDecision>> = {
   'tickets.update_status': {
     exemption:
       'Changes support workflow state. Denials of access to a ticket are audited separately.',
-    sample: () => ({
-      client: clientFor('manager1'),
+    sample: async () => ({
+      client: await clientFor('manager1'),
       options: {
-        params: sampleTicket(),
+        params: await sampleTicket(),
         json: { status: 'RESOLVED' },
       },
     }),
@@ -305,12 +315,12 @@ describe('mutating route audit coverage', () => {
   beforeAll(async () => {
     passwordHash = await hashPassword(PASSWORD);
   });
-  beforeEach(() => {
+  beforeEach(async () => {
     clock.set(NOW);
     clock.install();
-    ids = seedWorld(db);
-    db.transaction(seedHoneytokens);
-    db.update(users).set({ passwordHash }).where(eq(users.id, ids.employee1!)).run();
+    ids = await seedWorld(db);
+    await db.transaction(seedHoneytokens);
+    await db.update(users).set({ passwordHash }).where(eq(users.id, ids.employee1!));
     vi.stubEnv('TRUST_PROXY', 'false');
     vi.stubEnv('CAPTCHA_LOGIN_PROVIDER', 'internal');
     vi.stubEnv('CAPTCHA_PASSWORD_CHANGE_PROVIDER', 'internal');
@@ -340,8 +350,9 @@ describe('mutating route audit coverage', () => {
         return encodeURIComponent(value);
       });
       const before =
-        db.select({ seq: auditLog.seq }).from(auditLog).orderBy(desc(auditLog.seq)).limit(1).get()
-          ?.seq ?? 0;
+        (
+          await db.select({ seq: auditLog.seq }).from(auditLog).orderBy(desc(auditLog.seq)).limit(1)
+        )[0]?.seq ?? 0;
       try {
         const response = await client.request(
           { [method]: handler as DefinedRoute },
@@ -351,7 +362,7 @@ describe('mutating route audit coverage', () => {
         );
         expect(response.ok, 'sample returned HTTP ' + response.status).toBe(true);
         await response.arrayBuffer();
-        const appended = db.select().from(auditLog).where(gt(auditLog.seq, before)).all();
+        const appended = await db.select().from(auditLog).where(gt(auditLog.seq, before));
         if (decision.actions) {
           expect(appended.map(({ action }) => action)).toEqual(
             expect.arrayContaining(decision.actions),

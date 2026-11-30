@@ -199,11 +199,11 @@ const pendingAlerts = new Set<Promise<void>>();
  */
 function dispatchInBackground(db: AppDb, record: SecurityEventRecord): void {
   const run = dispatchAlerts(record)
-    .then((status) => {
-      db.update(securityEvents)
+    .then(async (status) => {
+      await db
+        .update(securityEvents)
         .set({ alertStatus: status, alertAttemptedAt: clock.now() })
-        .where(eq(securityEvents.id, record.id))
-        .run();
+        .where(eq(securityEvents.id, record.id));
     })
     .catch(() => undefined)
     .finally(() => pendingAlerts.delete(run));
@@ -244,7 +244,11 @@ function newRow(
   };
 }
 
-function afterInsert(db: AppDb, row: ReturnType<typeof newRow>, details: Record<string, unknown>) {
+async function afterInsert(
+  db: AppDb,
+  row: ReturnType<typeof newRow>,
+  details: Record<string, unknown>,
+) {
   if (row.alertStatus === 'PENDING') {
     dispatchInBackground(db, {
       id: row.id,
@@ -259,7 +263,7 @@ function afterInsert(db: AppDb, row: ReturnType<typeof newRow>, details: Record<
       requestId: row.requestId,
     });
   }
-  purgeIfDue(db);
+  await purgeIfDue(db);
 }
 
 /**
@@ -270,20 +274,26 @@ function afterInsert(db: AppDb, row: ReturnType<typeof newRow>, details: Record<
  * An event whose type asks for an alert is handed to the alert dispatchers afterwards, in the
  * background: see `dispatchAlerts`.
  */
-export function recordSecurityEvent(db: AppDb, input: SecurityEventInput): string | undefined {
-  const event = stageSecurityEvent(db, input);
-  event?.afterCommit(db);
+export async function recordSecurityEvent(
+  db: AppDb,
+  input: SecurityEventInput,
+): Promise<string | undefined> {
+  const event = await stageSecurityEvent(db, input);
+  await event?.afterCommit(db);
   return event?.id;
 }
 
 /** Allows the event and its audit row to share a transaction. Dispatch only after commit. */
-export function stageSecurityEvent(db: AppDb | AppTransaction, input: SecurityEventInput) {
+export async function stageSecurityEvent(db: AppDb | AppTransaction, input: SecurityEventInput) {
   const details = validated(input.type, input.details);
   if (!details) return undefined;
 
   const row = newRow(input, details);
-  db.insert(securityEvents).values(row).run();
-  return { id: row.id, afterCommit: (connection: AppDb) => afterInsert(connection, row, details) };
+  await db.insert(securityEvents).values(row);
+  return {
+    id: row.id,
+    afterCommit: async (connection: AppDb) => await afterInsert(connection, row, details),
+  };
 }
 
 /**
@@ -291,10 +301,10 @@ export function stageSecurityEvent(db: AppDb | AppTransaction, input: SecurityEv
  * Unlike `recordAggregated`, repeated observations do not increase a counter. This is used for
  * threshold signals such as password spraying, where one event per bucket is sufficient.
  */
-export function recordSecurityEventOncePerBucket(
+export async function recordSecurityEventOncePerBucket(
   db: AppDb,
   input: SecurityEventInput,
-): string | undefined {
+): Promise<string | undefined> {
   const details = validated(input.type, input.details);
   if (!details) return undefined;
 
@@ -302,9 +312,9 @@ export function recordSecurityEventOncePerBucket(
   const now = clock.now().getTime();
   const bucketStart = new Date(now - (now % AGGREGATION_BUCKET_MS));
   const bucketEnd = new Date(bucketStart.getTime() + AGGREGATION_BUCKET_MS);
-  const inserted = db.transaction(
-    (tx) => {
-      const existing = tx
+  const inserted = await db.transaction(async (tx) => {
+    const existing = (
+      await tx
         .select({ id: securityEvents.id })
         .from(securityEvents)
         .where(
@@ -315,18 +325,16 @@ export function recordSecurityEventOncePerBucket(
             lt(securityEvents.occurredAt, bucketEnd),
           ),
         )
-        .get();
-      if (existing) return undefined;
+    )[0];
+    if (existing) return undefined;
 
-      const row = newRow(input, details);
-      tx.insert(securityEvents).values(row).run();
-      return row;
-    },
-    { behavior: 'immediate' },
-  );
+    const row = newRow(input, details);
+    await tx.insert(securityEvents).values(row);
+    return row;
+  });
 
   if (!inserted) return undefined;
-  afterInsert(db, inserted, details);
+  await afterInsert(db, inserted, details);
   return inserted.id;
 }
 
@@ -336,7 +344,10 @@ export function recordSecurityEventOncePerBucket(
  * identical events are one row with `details.count = 1000`. The other details are those of the
  * first occurrence. Returns the id of the row, or `undefined` when the event was refused.
  */
-export function recordAggregated(db: AppDb, input: AggregatedEventInput): string | undefined {
+export async function recordAggregated(
+  db: AppDb,
+  input: AggregatedEventInput,
+): Promise<string | undefined> {
   const definition = SECURITY_EVENTS[input.type] as { aggregated?: true };
   if (!definition.aggregated) {
     return reject(`${input.type} is not an aggregated event type`);
@@ -349,9 +360,9 @@ export function recordAggregated(db: AppDb, input: AggregatedEventInput): string
   const bucketStart = new Date(now - (now % AGGREGATION_BUCKET_MS));
   const bucketEnd = new Date(bucketStart.getTime() + AGGREGATION_BUCKET_MS);
 
-  const result = db.transaction(
-    (tx) => {
-      const existing = tx
+  const result = await db.transaction(async (tx) => {
+    const existing = (
+      await tx
         .select({ id: securityEvents.id, details: securityEvents.details })
         .from(securityEvents)
         .where(
@@ -362,25 +373,23 @@ export function recordAggregated(db: AppDb, input: AggregatedEventInput): string
             lt(securityEvents.occurredAt, bucketEnd),
           ),
         )
-        .get();
+    )[0];
 
-      if (existing) {
-        const stored = JSON.parse(existing.details) as { count: number };
-        tx.update(securityEvents)
-          .set({ details: JSON.stringify({ ...stored, count: stored.count + 1 }) })
-          .where(eq(securityEvents.id, existing.id))
-          .run();
-        return { id: existing.id };
-      }
+    if (existing) {
+      const stored = JSON.parse(existing.details) as { count: number };
+      await tx
+        .update(securityEvents)
+        .set({ details: JSON.stringify({ ...stored, count: stored.count + 1 }) })
+        .where(eq(securityEvents.id, existing.id));
+      return { id: existing.id };
+    }
 
-      const row = newRow(input, details);
-      tx.insert(securityEvents).values(row).run();
-      return { id: row.id, row };
-    },
-    { behavior: 'immediate' },
-  );
+    const row = newRow(input, details);
+    await tx.insert(securityEvents).values(row);
+    return { id: row.id, row };
+  });
 
-  if (result.row) afterInsert(db, result.row, details);
-  else purgeIfDue(db);
+  if (result.row) await afterInsert(db, result.row, details);
+  else await purgeIfDue(db);
   return result.id;
 }

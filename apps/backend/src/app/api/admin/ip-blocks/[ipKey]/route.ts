@@ -13,8 +13,8 @@ export const DELETE = defineRoute({
   name: 'admin.ip_blocks.clear',
   auth: { stages: ['FULLY_AUTHENTICATED'], permission: PERMISSIONS.IP_BLOCKS_CLEAR },
   params: IpBlockParams,
-  handler: ({ requestId, session, params }) => {
-    clearAddressBlock(db, params.ipKey, { adminId: session.user.id, requestId });
+  handler: async ({ requestId, session, params }) => {
+    await clearAddressBlock(db, params.ipKey, { adminId: session.user.id, requestId });
     return new Response(null, { status: 204, headers: { 'Cache-Control': 'no-store' } });
   },
 });

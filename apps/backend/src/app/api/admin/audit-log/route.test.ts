@@ -38,10 +38,10 @@ const FILTER_FIELDS = [
 let ids: Record<string, string>;
 
 setUpSharedTestDb();
-beforeEach(() => {
+beforeEach(async () => {
   clock.set(NOW);
   clock.install();
-  ids = seedWorld(db);
+  ids = await seedWorld(db);
   vi.stubEnv('AUDIT_EXPORT_MAX_ROWS', undefined);
   vi.spyOn(console, 'info').mockImplementation(() => undefined);
 });
@@ -50,13 +50,13 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-const admin = () => createApiClient().signIn(signInAs(db, ids.ADMIN!));
-const rowsFor = (action: string) =>
-  db.select().from(auditLog).where(eq(auditLog.action, action)).orderBy(auditLog.seq).all();
+const admin = async () => createApiClient().signIn(await signInAs(db, ids.ADMIN!));
+const rowsFor = async (action: string) =>
+  await db.select().from(auditLog).where(eq(auditLog.action, action)).orderBy(auditLog.seq);
 type RowInput = Partial<Parameters<typeof appendAuditEntry>[1]>;
 
-function append(input: RowInput = {}, offsetMs = -5_000) {
-  return appendAuditEntry(
+async function append(input: RowInput = {}, offsetMs = -5_000) {
+  return await appendAuditEntry(
     db,
     {
       actorType: 'ANONYMOUS',
@@ -79,11 +79,11 @@ describe('audit log verification API', () => {
   const integrityUrl = URL + '/integrity';
 
   it('SEC-81 SEC-82 verifies the pre-append head and persists the successful result', async () => {
-    const client = admin();
+    const client = await admin();
     expect(await (await client.get(integrity, integrityUrl)).json()).toEqual({
       verification: null,
     });
-    const row = append();
+    const row = await append();
     const response = await client.post(verify, verifyUrl);
     expect(response.status).toBe(200);
     expect(response.headers.get('cache-control')).toBe('no-store');
@@ -98,7 +98,7 @@ describe('audit log verification API', () => {
       headSeq: row.seq,
       headHash: row.entryHash,
     });
-    const [recorded] = rowsFor('AUDIT_LOG_VERIFIED');
+    const [recorded] = await rowsFor('AUDIT_LOG_VERIFIED');
     expect(recorded).toMatchObject({
       seq: row.seq + 1,
       outcome: 'SUCCESS',
@@ -115,13 +115,14 @@ describe('audit log verification API', () => {
   });
 
   it('SEC-83 reports and preserves the newest tampered verification', async () => {
-    const client = admin();
-    const row = append();
+    const client = await admin();
+    const row = await append();
     await client.post(verify, verifyUrl);
-    db.$client.exec('DROP TRIGGER audit_log_no_update');
-    db.$client
-      .prepare('UPDATE audit_log SET description = ? WHERE seq = ?')
-      .run('Modified', row.seq);
+    await db.$client.query('ALTER TABLE audit_log DISABLE TRIGGER audit_log_no_update_or_delete');
+    await db.$client.query('UPDATE audit_log SET description = $1 WHERE seq = $2', [
+      'Modified',
+      row.seq,
+    ]);
     const response = await client.post(verify, verifyUrl);
     expect(response.status).toBe(200);
     const firstProblem = { seq: row.seq, id: row.id, kind: 'HASH_MISMATCH' };
@@ -133,7 +134,7 @@ describe('audit log verification API', () => {
       verifiedAt: NOW.toISOString(),
     };
     expect(await response.json()).toMatchObject({ ...summary, problems: [firstProblem] });
-    const recorded = rowsFor('AUDIT_LOG_VERIFIED');
+    const recorded = await rowsFor('AUDIT_LOG_VERIFIED');
     expect(recorded.map((entry) => entry.outcome)).toEqual(['SUCCESS', 'FAILURE']);
     expect(JSON.parse(recorded[1]!.details)).toMatchObject({ checkedEntries: 2, firstProblem });
     expect(await (await client.get(integrity, integrityUrl)).json()).toEqual({
@@ -142,40 +143,48 @@ describe('audit log verification API', () => {
   });
 
   it('requires CSRF and refuses a concurrent request or a failed audit write', async () => {
-    const client = admin();
+    const client = await admin();
     const forged = await client.post(verify, verifyUrl, { headers: { 'x-xsrf-token': 'wrong' } });
     expect(forged.status).toBe(403);
-    for (let i = 0; i < 3; i++) append();
+    for (let i = 0; i < 3; i++) await append();
+    const blocker = await db.$client.connect();
+    await blocker.query('BEGIN');
+    await blocker.query('LOCK TABLE audit_log IN ACCESS EXCLUSIVE MODE');
     const running = verifyAuditChain(db, { batchSize: 1 });
-    const conflict = await client.post(verify, verifyUrl);
-    expect(conflict.status).toBe(409);
-    expect(await conflict.json()).toMatchObject({ error: { code: 'VERIFICATION_IN_PROGRESS' } });
-    await running;
+    try {
+      const conflict = await client.post(verify, verifyUrl);
+      expect(conflict.status).toBe(409);
+      expect(await conflict.json()).toMatchObject({ error: { code: 'VERIFICATION_IN_PROGRESS' } });
+    } finally {
+      await blocker.query('ROLLBACK');
+      blocker.release();
+      await running;
+    }
 
-    rejectAuditInserts(db);
+    await rejectAuditInserts(db);
     const failure = await client.post(verify, verifyUrl);
     expect(failure.status).toBe(500);
     expect(await failure.json()).toMatchObject({ error: { code: 'AUDIT_UNAVAILABLE' } });
-    expect(rowsFor('AUDIT_LOG_VERIFIED')).toEqual([]);
+    expect(await rowsFor('AUDIT_LOG_VERIFIED')).toEqual([]);
   });
 });
 
 describe('audit log read API', () => {
   it('SEC-79 combines user, UTC range, multiple actions and outcome with deterministic paging', async () => {
-    const first = append({ subjectLogin: 'employee1' }, -3_000);
-    const second = append(
+    const first = await append({ subjectLogin: 'employee1' }, -3_000);
+    const second = await append(
       { ...good, actorType: 'USER', actorUserId: ids.employee1, actorLogin: 'employee1' },
       -3_000,
     );
-    const latest = append({ subjectLogin: 'employee1' }, -2_000);
-    append({ subjectLogin: 'guest1' }, -2_000);
-    append({ subjectLogin: 'employee1' }, -6_000);
-    append(
+    const latest = await append({ subjectLogin: 'employee1' }, -2_000);
+    await append({ subjectLogin: 'guest1' }, -2_000);
+    await append({ subjectLogin: 'employee1' }, -6_000);
+    await append(
       { action: 'AUTH_LOGOUT', outcome: 'SUCCESS', details: {}, subjectLogin: 'employee1' },
       -2_000,
     );
 
-    const client = admin();
+    const client = await admin();
     const query = {
       user: 'employee1',
       from: '2026-11-26T09:14:57Z',
@@ -229,9 +238,9 @@ describe('audit log read API', () => {
   });
 
   it.each(['%', '_', '\\', "'"])('matches the literal user filter %s', async (character) => {
-    const literal = append({ actorLogin: 'with' + character + 'literal' });
-    append({ subjectLogin: 'unrelated' });
-    const response = await admin().get(list, filter({ user: character }));
+    const literal = await append({ actorLogin: 'with' + character + 'literal' });
+    await append({ subjectLogin: 'unrelated' });
+    const response = await (await admin()).get(list, filter({ user: character }));
     expect(response.status).toBe(200);
     const body = await response.json();
     expect(body.total).toBe(1);
@@ -248,14 +257,14 @@ describe('audit log read API', () => {
     { unknown: '1' },
   ];
   it.each(invalidQueries)('rejects invalid or unknown query parameters %j', async (query) => {
-    expect((await admin().get(list, filter(query))).status).toBe(400);
-    expect(rowsFor('AUDIT_LOG_VIEWED')).toEqual([]);
+    expect((await (await admin()).get(list, filter(query))).status).toBe(400);
+    expect(await rowsFor('AUDIT_LOG_VIEWED')).toEqual([]);
   });
 
   it('SEC-81 records one view across both endpoints per session in a rolling five-minute window', async () => {
-    const row = append();
-    const first = admin();
-    const second = admin();
+    const row = await append();
+    const first = await admin();
+    const second = await admin();
     const view = () => first.get(list, URL);
     expect((await view()).status).toBe(200);
     expect(
@@ -263,11 +272,11 @@ describe('audit log read API', () => {
     ).toBe(200);
     clock.advance(299_999);
     expect((await view()).status).toBe(200);
-    expect(rowsFor('AUDIT_LOG_VIEWED')).toHaveLength(1);
+    expect(await rowsFor('AUDIT_LOG_VIEWED')).toHaveLength(1);
     expect((await second.get(list, URL)).status).toBe(200);
     clock.advance(1);
     expect((await view()).status).toBe(200);
-    const views = rowsFor('AUDIT_LOG_VIEWED');
+    const views = await rowsFor('AUDIT_LOG_VIEWED');
     expect(views).toHaveLength(3);
     expect(views[0]?.details).toBe(views[2]?.details);
     expect(views[1]?.details).not.toBe(views[0]?.details);
@@ -276,11 +285,14 @@ describe('audit log read API', () => {
 
 describe('audit log export API', () => {
   it('SEC-80 and SEC-81 stream exactly the selected rows, include hashes and record the export first', async () => {
-    const first = append({ actorLogin: '=HYPERLINK("https://example.test","Label")' }, -4_000);
-    append({ ...good }, -3_000);
-    const last = append({ actorLogin: 'name, with "quotes"' }, -2_000);
+    const first = await append(
+      { actorLogin: '=HYPERLINK("https://example.test","Label")' },
+      -4_000,
+    );
+    await append({ ...good }, -3_000);
+    const last = await append({ actorLogin: 'name, with "quotes"' }, -2_000);
     const filters = { action: ['AUTH_LOGIN_FAILURE'], from: '2026-11-26T09:14:56.000Z' };
-    const client = admin();
+    const client = await admin();
     const jsonl = await client.post(exportRoute, URL + '/export', {
       json: { ...filters, format: 'jsonl' },
     });
@@ -292,7 +304,7 @@ describe('audit log export API', () => {
       'attachment; filename="audit-log-2026-11-26T09-15-00.000Z.jsonl"',
     );
     expect(jsonl.headers.get('content-type')).toContain('application/x-ndjson');
-    const [exported] = rowsFor('AUDIT_LOG_EXPORTED');
+    const [exported] = await rowsFor('AUDIT_LOG_EXPORTED');
     expect(JSON.parse(exported!.details)).toEqual({
       filters,
       format: 'jsonl',
@@ -300,7 +312,7 @@ describe('audit log export API', () => {
       firstSeq: first.seq,
       lastSeq: last.seq,
     });
-    append({ subjectLogin: 'will-not-enter-this-stream' }, -1_000);
+    await append({ subjectLogin: 'will-not-enter-this-stream' }, -1_000);
     const entries = (await jsonl.text())
       .trimEnd()
       .split('\n')
@@ -330,8 +342,10 @@ describe('audit log export API', () => {
   });
 
   it('recomputes the stored chain independently from a multi-batch JSON Lines export', async () => {
-    for (let i = 0; i < 510; i++) append();
-    const response = await admin().post(exportRoute, URL + '/export', {
+    for (let i = 0; i < 510; i++) await append();
+    const response = await (
+      await admin()
+    ).post(exportRoute, URL + '/export', {
       json: { format: 'jsonl' },
     });
     expect(response.status).toBe(200);
@@ -354,7 +368,9 @@ describe('audit log export API', () => {
   });
 
   it('returns an empty, audited export when nothing matches', async () => {
-    const response = await admin().post(exportRoute, URL + '/export', {
+    const response = await (
+      await admin()
+    ).post(exportRoute, URL + '/export', {
       json: {
         format: 'csv',
         user: 'no-match',
@@ -365,7 +381,7 @@ describe('audit log export API', () => {
       [...FILTER_FIELDS, 'prev_hash', 'entry_hash'].join(','),
       '',
     ]);
-    expect(JSON.parse(rowsFor('AUDIT_LOG_EXPORTED')[0]!.details)).toMatchObject({
+    expect(JSON.parse((await rowsFor('AUDIT_LOG_EXPORTED'))[0]!.details)).toMatchObject({
       rowCount: 0,
       firstSeq: null,
       lastSeq: null,
@@ -373,26 +389,26 @@ describe('audit log export API', () => {
   });
 
   it('enforces the cap and emits no attachment when audit persistence fails', async () => {
-    append();
-    append();
+    await append();
+    await append();
     vi.stubEnv('AUDIT_EXPORT_MAX_ROWS', '1');
-    const client = admin();
+    const client = await admin();
     const tooLarge = await client.post(exportRoute, URL + '/export', { json: { format: 'csv' } });
     expect(tooLarge.status).toBe(400);
     expect(await tooLarge.json()).toMatchObject({ error: { code: 'EXPORT_TOO_LARGE' } });
-    expect(rowsFor('AUDIT_LOG_EXPORTED')).toEqual([]);
+    expect(await rowsFor('AUDIT_LOG_EXPORTED')).toEqual([]);
 
     vi.stubEnv('AUDIT_EXPORT_MAX_ROWS', '2');
-    rejectAuditInserts(db);
+    await rejectAuditInserts(db);
     const failed = await client.post(exportRoute, URL + '/export', { json: { format: 'csv' } });
     expect(failed.status).toBe(500);
     expect(failed.headers.has('content-disposition')).toBe(false);
     expect(await failed.json()).toMatchObject({ error: { code: 'AUDIT_UNAVAILABLE' } });
-    expect(rowsFor('AUDIT_LOG_EXPORTED')).toEqual([]);
+    expect(await rowsFor('AUDIT_LOG_EXPORTED')).toEqual([]);
   });
 
   it('rejects forged CSRF tokens, pagination in exports and invalid export configuration', async () => {
-    const client = admin();
+    const client = await admin();
     const forged = await client.post(exportRoute, URL + '/export', {
       json: { format: 'csv' },
       headers: { 'x-xsrf-token': 'wrong' },
@@ -406,6 +422,6 @@ describe('audit log export API', () => {
     expect(
       (await client.post(exportRoute, URL + '/export', { json: { format: 'csv' } })).status,
     ).toBe(500);
-    expect(rowsFor('AUDIT_LOG_EXPORTED')).toEqual([]);
+    expect(await rowsFor('AUDIT_LOG_EXPORTED')).toEqual([]);
   });
 });

@@ -58,7 +58,10 @@ describe('hashPassword (SEC-03)', () => {
   });
 
   it('salts every hash: the same password yields two different strings that both verify', async () => {
-    const [first, second] = await Promise.all([hashPassword(PASSWORD), hashPassword(PASSWORD)]);
+    const [first, second] = await Promise.all([
+      await hashPassword(PASSWORD),
+      await hashPassword(PASSWORD),
+    ]);
 
     expect(first).not.toBe(second);
     expect(parsePhc(first).salt).not.toBe(parsePhc(second).salt);

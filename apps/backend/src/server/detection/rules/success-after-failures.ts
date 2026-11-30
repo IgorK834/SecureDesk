@@ -14,33 +14,38 @@ export const successAfterFailures: DetectionRule = {
   threshold,
   windowMinutes,
   appliesTo: ['AUTH_LOGIN_SUCCESS'],
-  evaluate({ db, entry, now }) {
+  async evaluate({ db, entry, now }) {
     if (!entry.subjectLogin) return null;
     const sameAccount = eq(auditLog.subjectLogin, entry.subjectLogin);
-    const lastSuccess = db
-      .select({ seq: auditLog.seq })
-      .from(auditLog)
-      .where(
-        and(sameAccount, eq(auditLog.action, 'AUTH_LOGIN_SUCCESS'), lt(auditLog.seq, entry.seq)),
-      )
-      .orderBy(desc(auditLog.seq))
-      .limit(1)
-      .get();
-    const result = db
-      .select({ count: count(), firstSeq: min(auditLog.seq), earliest: min(auditLog.occurredAt) })
-      .from(auditLog)
-      .where(
-        and(
-          sameAccount,
-          eq(auditLog.action, 'AUTH_LOGIN_FAILURE'),
-          eq(auditLog.details, wrongPassword),
-          gt(auditLog.seq, lastSuccess?.seq ?? 0),
-          lt(auditLog.seq, entry.seq),
-          gte(auditLog.occurredAt, new Date(now.getTime() - windowMinutes * 60_000).toISOString()),
-          lte(auditLog.occurredAt, now.toISOString()),
-        ),
-      )
-      .get()!;
+    const lastSuccess = (
+      await db
+        .select({ seq: auditLog.seq })
+        .from(auditLog)
+        .where(
+          and(sameAccount, eq(auditLog.action, 'AUTH_LOGIN_SUCCESS'), lt(auditLog.seq, entry.seq)),
+        )
+        .orderBy(desc(auditLog.seq))
+        .limit(1)
+    )[0];
+    const result = (
+      await db
+        .select({ count: count(), firstSeq: min(auditLog.seq), earliest: min(auditLog.occurredAt) })
+        .from(auditLog)
+        .where(
+          and(
+            sameAccount,
+            eq(auditLog.action, 'AUTH_LOGIN_FAILURE'),
+            eq(auditLog.details, wrongPassword),
+            gt(auditLog.seq, lastSuccess?.seq ?? 0),
+            lt(auditLog.seq, entry.seq),
+            gte(
+              auditLog.occurredAt,
+              new Date(now.getTime() - windowMinutes * 60_000).toISOString(),
+            ),
+            lte(auditLog.occurredAt, now.toISOString()),
+          ),
+        )
+    )[0]!;
     return result.count >= threshold
       ? {
           count: result.count,

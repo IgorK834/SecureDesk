@@ -27,45 +27,43 @@ export function auditVerifyIntervalMs(): number {
 export async function runAuditVerification(db: AppDb, dueBefore?: number) {
   const audit = systemAudit();
   const result = await verifyAuditChain(db);
-  const saved = db.transaction(
-    (tx) => {
-      const previous = latestVerificationEntry(tx);
-      // A separate process might have verified while this one was scanning.
-      if (dueBefore !== undefined && previous && Date.parse(previous.verifiedAt) > dueBefore) {
-        return undefined;
-      }
-      const report = recordVerification(tx, audit, result);
-      if (result.status === 'INTACT') return { report };
+  const saved = await db.transaction(async (tx) => {
+    const previous = await latestVerificationEntry(tx);
+    // A separate process might have verified while this one was scanning.
+    if (dueBefore !== undefined && previous && Date.parse(previous.verifiedAt) > dueBefore) {
+      return undefined;
+    }
+    const report = await recordVerification(tx, audit, result);
+    if (result.status === 'INTACT') return { report };
 
-      const details = { firstProblem: result.firstProblem };
-      const lastFinding = tx
+    const details = { firstProblem: result.firstProblem };
+    const lastFinding = (
+      await tx
         .select({ details: auditLog.details })
         .from(auditLog)
         .where(eq(auditLog.action, 'AUDIT_TAMPER_DETECTED'))
         .orderBy(desc(auditLog.seq))
         .limit(1)
-        .get();
-      const finding = audit.record(tx, {
-        action: 'AUDIT_TAMPER_DETECTED',
-        outcome: 'FAILURE',
-        details,
-      });
-      if (previous?.outcome !== 'SUCCESS' && lastFinding?.details === canonicalDetails(details)) {
-        return { report };
-      }
-      const alert = stageDetectionAlert(db, tx, audit, {
-        ruleId: 'AUDIT_TAMPER',
-        severity: 'CRITICAL',
-        subject: null,
-        count: 1,
-        windowMinutes: 0,
-        auditSeq: finding!.seq,
-      });
-      return { report, alert };
-    },
-    { behavior: 'immediate' },
-  );
-  saved?.alert?.afterCommit(db);
+    )[0];
+    const finding = await audit.record(tx, {
+      action: 'AUDIT_TAMPER_DETECTED',
+      outcome: 'FAILURE',
+      details,
+    });
+    if (previous?.outcome !== 'SUCCESS' && lastFinding?.details === canonicalDetails(details)) {
+      return { report };
+    }
+    const alert = await stageDetectionAlert(db, tx, audit, {
+      ruleId: 'AUDIT_TAMPER',
+      severity: 'CRITICAL',
+      subject: null,
+      count: 1,
+      windowMinutes: 0,
+      auditSeq: finding!.seq,
+    });
+    return { report, alert };
+  });
+  await saved?.alert?.afterCommit(db);
   return saved?.report;
 }
 
@@ -85,7 +83,7 @@ export async function verifyIfDue(db: AppDb) {
   await setImmediate();
 
   try {
-    const verifiedAt = Date.parse(latestVerificationEntry(db)?.verifiedAt ?? '');
+    const verifiedAt = Date.parse((await latestVerificationEntry(db))?.verifiedAt ?? '');
     if (verifiedAt + interval > now) {
       nextCheckAt.set(db, verifiedAt + interval);
       return undefined;

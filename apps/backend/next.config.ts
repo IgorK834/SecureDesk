@@ -13,6 +13,10 @@ loadEnvConfig(
 
 const nextConfig: NextConfig = {
   agentRules: false,
+  ...(process.env.SECUREDESK_STANDALONE === '1' && {
+    output: 'standalone',
+    outputFileTracingRoot: path.resolve(process.cwd(), '../..'),
+  }),
   // The framework otherwise prints the raw incoming URL in development.
   ...(process.env.CANARYTOKENS_WEBHOOK_SECRET?.trim() && { logging: { incomingRequests: false } }),
   // Native modules must be required at runtime, not bundled.
