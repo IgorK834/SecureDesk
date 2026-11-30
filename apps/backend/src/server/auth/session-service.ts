@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { hash, randomBytes, randomUUID } from 'node:crypto';
 import { and, eq, getTableColumns, isNull, ne } from 'drizzle-orm';
 import { systemAudit, type AuditContext } from '../audit/context';
 import type { AppDb } from '../db/connection';
@@ -46,7 +46,7 @@ export interface ResolvedSession {
 
 /** The digest stored in `sessions.token_hash`. The token has 256 bits of entropy, so a fast hash is enough. */
 export function hashSessionToken(token: string): string {
-  return createHash('sha256').update(token).digest('hex');
+  return hash('sha256', token, 'hex');
 }
 
 function toSessionInfo(row: typeof sessions.$inferSelect): SessionInfo {
@@ -67,21 +67,16 @@ export async function createSession(
 ): Promise<CreatedSession> {
   const token = randomBytes(32).toString('base64url');
   const now = clock.now();
-  const row = (
-    await db
-      .insert(sessions)
-      .values({
-        userId,
-        tokenHash: hashSessionToken(token),
-        authStage,
-        createdAt: now,
-        lastActivityAt: now,
-        expiresAt: new Date(now.getTime() + SESSION_ABSOLUTE_LIFETIME_MS),
-      })
-      .returning()
-  )[0];
-  if (!row) throw new Error('Session insert did not return a row');
-  return { token, session: toSessionInfo(row) };
+  const session: SessionInfo = {
+    id: randomUUID(),
+    userId,
+    authStage,
+    createdAt: now,
+    lastActivityAt: now,
+    expiresAt: new Date(now.getTime() + SESSION_ABSOLUTE_LIFETIME_MS),
+  };
+  await db.insert(sessions).values({ ...session, tokenHash: hashSessionToken(token) });
+  return { token, session };
 }
 
 /**

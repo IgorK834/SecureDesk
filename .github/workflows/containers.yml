@@ -21,7 +21,7 @@ jobs:
           POSTGRES_PASSWORD: postgres
         ports: ['5432/tcp']
         options: >-
-          --health-cmd 'pg_isready -U postgres -d securedesk_import_test'
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d securedesk_import_test"
           --health-interval 2s --health-timeout 3s --health-retries 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

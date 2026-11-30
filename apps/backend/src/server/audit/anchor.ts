@@ -1,8 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import {
-  lstatSync,
+  closeSync,
+  constants,
+  fstatSync,
   mkdirSync,
-  readFileSync,
+  openSync,
+  readSync,
   renameSync,
   rmSync,
   statSync,
@@ -54,14 +57,26 @@ export function auditAnchorPath(database: string): string | undefined {
 
 export function readAnchor(filename: string | undefined): AnchorRead {
   if (!filename) return { status: 'MISSING' };
+  let fd: number;
   try {
-    const info = lstatSync(filename, { throwIfNoEntry: false });
-    if (!info) return { status: 'MISSING' };
+    fd = openSync(filename, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT'
+      ? { status: 'MISSING' }
+      : { status: 'INVALID' };
+  }
+  try {
+    const info = fstatSync(fd);
     if (!info.isFile() || info.size > 1024) return { status: 'INVALID' };
-    const parsed = Anchor.safeParse(JSON.parse(readFileSync(filename, 'utf8')));
+    const buffer = Buffer.alloc(1025);
+    const length = readSync(fd, buffer, 0, buffer.length, 0);
+    if (length > 1024) return { status: 'INVALID' };
+    const parsed = Anchor.safeParse(JSON.parse(buffer.toString('utf8', 0, length)));
     return parsed.success ? { status: 'PRESENT', anchor: parsed.data } : { status: 'INVALID' };
   } catch {
     return { status: 'INVALID' };
+  } finally {
+    closeSync(fd);
   }
 }
 
