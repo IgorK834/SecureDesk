@@ -97,6 +97,7 @@ jobs:
       - uses: ./.github/actions/setup
       - run: npm run sbom -- --output-file securedesk.cdx.json
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - uses: slsa-framework/slsa-verifier/actions/installer@ea584f4502babc6f60d9bc799dbbb13c1caa9ee6 # v2.7.1
       - name: Sign and attest image digests
         env:
           GH_TOKEN: ${{ github.token }}
@@ -109,9 +110,16 @@ jobs:
           printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
           printf '%s\n' "$PREFIX-backend@$BACKEND_DIGEST" "$PREFIX-frontend@$FRONTEND_DIGEST" \
             "$PREFIX-db-tools@$DB_TOOLS_DIGEST" > image-digests.txt
+          identity="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/.github/workflows/release.yml@$GITHUB_REF"
+          issuer=https://token.actions.githubusercontent.com
           while IFS= read -r image; do
             cosign sign --yes "$image"
             cosign attest --yes --type cyclonedx --predicate securedesk.cdx.json "$image"
+            cosign verify --certificate-identity "$identity" --certificate-oidc-issuer "$issuer" "$image"
+            cosign verify-attestation --type cyclonedx --certificate-identity "$identity" \
+              --certificate-oidc-issuer "$issuer" "$image"
+            slsa-verifier verify-image "$image" --source-uri "${GITHUB_SERVER_URL#https://}/$GITHUB_REPOSITORY" \
+              --source-tag "$GITHUB_REF_NAME"
           done < image-digests.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
