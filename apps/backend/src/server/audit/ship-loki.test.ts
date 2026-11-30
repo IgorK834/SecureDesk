@@ -139,7 +139,9 @@ it('SEC-95 queues work after commit, backs off and catches up while requests kee
   await vi.advanceTimersByTimeAsync(2000);
   await vi.waitFor(() => expect(remote.received.map((row) => row.seq)).toEqual([1, 2, 3]));
   expect(log).toHaveBeenCalledTimes(2);
-  await vi.waitFor(() => expect(vi.getTimerCount()).toBe(0));
+  await vi.waitFor(async () => {
+    expect((await db.select().from(lokiShipCursor))[0]?.lastSeq).toBe(3);
+  });
 });
 
 it('uses a lease across connections and ships only the captured head while new writes continue', async () => {

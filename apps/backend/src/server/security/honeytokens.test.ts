@@ -145,7 +145,7 @@ describe('triggerHoneytoken and CanarytokensDispatcher', () => {
       [ACCOUNT_TRAP_ALERT_ENV]: 'http://canary-stub.test/web-bug',
     });
     const base = {
-      id: 'event-id',
+      id: '00000000-0000-4000-8000-000000000001',
       severity: 'CRITICAL' as const,
       occurredAt: T0,
       ipKey: '203.0.113.9',
