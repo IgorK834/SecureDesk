@@ -256,6 +256,8 @@ image files outside `docs/report-evidence/`. The test command starts one Postgre
 Testcontainers instance, migrates a template once and gives database fixtures fresh clones.
 Cleanup closes each pool, drops each clone and stops the container at the end of the command.
 The session-restart case closes and reopens its pool against the same clone.
+CI runs two Vitest shards in parallel with separate PostgreSQL instances. The required `test`
+job merges both reports and applies the same coverage threshold to their combined results.
 No automated test waits for wall-clock time: unit boundaries use `FakeClock`, and the browser idle
 journey backdates only its active row in the isolated E2E database before exercising the real
 server-side expiry path.
