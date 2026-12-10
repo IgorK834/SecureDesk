@@ -23,6 +23,7 @@ export default defineConfig({
   ],
   test: {
     environment: 'node',
+    pool: 'threads',
     maxWorkers: 4,
     setupFiles: ['tests/helpers/clean-env.ts'],
     projects: [
@@ -65,6 +66,7 @@ export default defineConfig({
       include: [
         'apps/backend/src/**/*.ts',
         'apps/backend/scripts/audit-tamper-demo/demo.ts',
+        'apps/backend/scripts/migrate-sqlite-to-pg.ts',
         'apps/frontend/src/app/**/*.ts',
         'scripts/bot-sim/{guards,request-budget,report,runner}.ts',
       ],

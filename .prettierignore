@@ -9,5 +9,5 @@ CLAUDE.md
 AGENTS.md
 docs/course/backlog.md
 docs/design-concept/
-apps/backend/src/server/db/migrations/meta/
+apps/backend/src/server/db/migrations-sqlite-legacy/meta/
 deploy/helm/**/templates/

@@ -38,8 +38,7 @@ from mutation and preserve the built-in `ADMIN` account.
 1. Stop local writers. Keep an owner-readable backup made with SQLite's backup API or `.backup`
    command, along with the audit head anchor if one exists. A plain copy of a live WAL-mode
    database file can miss recent commits.
-2. Run `npm run db:import:sqlite` to use `DATABASE_PATH` from the local `.env`, or run
-   `npm run db:import:sqlite -- /absolute/path/to/database.sqlite`. The configured
+2. Run `npm run db:import:sqlite -- /absolute/path/to/database.sqlite`. The configured
    `AUDIT_ANCHOR_PATH` applies to the selected source when set.
 3. Confirm `INTACT` and review the reported table counts. The import uses a private SQLite
    snapshot, applies pending legacy migrations to that snapshot and checks every table for column
@@ -52,3 +51,11 @@ from mutation and preserve the built-in `ADMIN` account.
 
 The importer refuses a target with application rows. For a trial import, use a fresh PostgreSQL
 database.
+
+## Roll back
+
+1. Stop writes to PostgreSQL and retain its volume or take a backup. Any writes made after
+   cutover need separate reconciliation before serving requests from the SQLite backup.
+2. Restore the SQLite backup and its matching audit anchor to owner-only paths. Start the prior
+   SQLite-capable release configured with those restored paths.
+3. Check health and verify the restored audit chain before routing traffic back to that release.

@@ -22,6 +22,17 @@ PostgreSQL is the runtime database (decision D4-01). Tests start a disposable Po
 and allocate isolated databases from a migrated template. Two roles, `securedesk_migrator` and `securedesk_app`, separate
 schema changes from runtime access. The `sd-audit-v1` format is unchanged (D4-03).
 
+## Transaction locking
+
+Application write transactions acquire the existing transaction-scoped PostgreSQL advisory lock
+before reading shared state. The same lock protects audit sequence allocation, credential
+reservations and session changes. It releases when the transaction commits or rolls back.
+
+A PostgreSQL 17 loopback benchmark measured 50 contended transactions across two connections,
+with 25 transactions per connection. Across seven measured iterations, the median was 15.4 ms
+for the advisory lock and 16.2 ms for `SELECT … FOR UPDATE` on a shared row. Both serialized the
+work. The advisory lock also avoids maintaining a dedicated lock row.
+
 ## Consequences
 
 - Good: one runtime dialect, one migration history, one trigger implementation, least-privilege runtime. The legacy migrations remain available to the SQLite importer.

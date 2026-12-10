@@ -50,7 +50,7 @@ const CONTROLS: Control[] = [
   {
     name: 'Role and object-level authorization',
     where: [`${BACKEND}/permissions/matrix.ts`, `${BACKEND}/tickets/policy.ts`],
-    tests: ['15-17', '28', '29'],
+    tests: ['15-17', '28', '29', '99'],
   },
   {
     name: 'Revocable sessions, idle and absolute timeouts',
@@ -66,7 +66,7 @@ const CONTROLS: Control[] = [
   {
     name: 'Rate limiting and account lockout',
     where: [`${BACKEND}/security/rate-limiter.ts`, `${BACKEND}/auth/login-guard.ts`],
-    tests: ['27', '31-33', '35-39'],
+    tests: ['27', '31-33', '35-39', '101'],
   },
   {
     name: 'CAPTCHA (local, Turnstile, reCAPTCHA)',
@@ -100,8 +100,13 @@ const CONTROLS: Control[] = [
   },
   {
     name: 'Append-only, hash-chained audit table',
-    where: [`${BACKEND}/audit/chain.ts`, `${BACKEND}/db/migrations/0007_protect_audit_log.sql`],
-    tests: ['74-78'],
+    where: [`${BACKEND}/audit/chain.ts`, `${BACKEND}/db/migrations-postgres/0000_baseline.sql`],
+    tests: ['74-78', '97-98', '100'],
+  },
+  {
+    name: 'Verified database import',
+    where: ['apps/backend/scripts/migrate-sqlite-to-pg.ts'],
+    tests: ['105'],
   },
   {
     name: 'Audit log browsing and export',
@@ -139,7 +144,7 @@ function expand(spec: string): number[] {
 const id = (n: number) => `SEC-${String(n).padStart(2, '0')}`;
 const testing = readFileSync(join(root, 'docs/testing.md'), 'utf8');
 const documented = new Set(
-  [...testing.matchAll(/^\| (SEC-\d{2}) \|/gm)].map((match) => match[1] as string),
+  [...testing.matchAll(/^\| (SEC-\d{2,3}) +\|/gm)].map((match) => match[1] as string),
 );
 
 const problems: string[] = [];

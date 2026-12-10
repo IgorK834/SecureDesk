@@ -472,7 +472,7 @@ permission, so a Manager, Employee or Guest gets `403` and an anonymous caller `
   own session, and the new password lapses after 12 hours like every reset password. Two
   consequences follow. **Lockout:** the password is shown once; if it is lost, or lapses unused,
   no other account can reset ADMIN, and there is no in-app recovery (a development database is
-  rebuilt with `db:reset:dev`, as in [database-schema.md](database-schema.md#admin-does-not-lapse-after-12-hours)).
+  rebuilt on a fresh PostgreSQL instance, as in [database-schema.md](database-schema.md#admin-does-not-lapse-after-12-hours)).
   **Takeover:** a stolen ADMIN session can reset the password and then, because the forced change
   asks for no current password, choose a new one, without ever knowing the old one; every other
   session is revoked in the process. The confirmation dialog warns about the first.

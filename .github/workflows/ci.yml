@@ -160,19 +160,15 @@ jobs:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.version }}
       - run: npx playwright install --with-deps chromium
-      - name: Run Modules 1 to 3
+      - name: Run Playwright on PostgreSQL
         run: |
-          for module in module1 module2 module3; do
-            export SECUREDESK_E2E_DIR="$E2E_RUN_DIR/$module"
-            mkdir -p "$SECUREDESK_E2E_DIR"
-            npm run "test:e2e:$module"
-          done
-      - name: Run idle-timeout journey
-        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')
-        run: |
-          export SECUREDESK_E2E_DIR="$E2E_RUN_DIR/idle-timeout"
+          export SECUREDESK_E2E_DIR="$E2E_RUN_DIR/browser"
           mkdir -p "$SECUREDESK_E2E_DIR"
-          npm run test:e2e -- --grep @slow
+          if [[ "$GITHUB_REF" == "refs/heads/main" && ( "$GITHUB_EVENT_NAME" == "push" || "$GITHUB_EVENT_NAME" == "schedule" ) ]]; then
+            npm run test:e2e
+          else
+            npm run test:e2e -- --grep-invert @slow
+          fi
       - name: Upload Playwright diagnostics
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

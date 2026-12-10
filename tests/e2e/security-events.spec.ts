@@ -26,7 +26,11 @@ test('SEC-58: an administrator reviews and acknowledges a trap alert while other
   ).toBeVisible();
   await expect(page.getByText('Backup administrator account', { exact: true })).toBeVisible();
 
-  await page.getByRole('button', { name: 'Acknowledge' }).click();
+  await page
+    .getByRole('row')
+    .filter({ hasText: 'HONEYTOKEN_TRIGGERED' })
+    .getByRole('button', { name: 'Acknowledge' })
+    .click();
   await expect(page.getByText('Security event acknowledged.')).toBeVisible();
   await expect(banner).toBeHidden();
 

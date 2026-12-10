@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { Client } from 'pg';
@@ -100,7 +101,7 @@ async function copyTable(
   const { rows: columns } = await target.query<Column>(
     `SELECT column_name AS name, data_type AS type FROM information_schema.columns
      WHERE table_schema = 'public' AND table_name = $1
-       AND (is_identity = 'NO' OR $1 = 'audit_log') ORDER BY ordinal_position`,
+       AND (table_name, column_name) <> ('login_attempts', 'sequence') ORDER BY ordinal_position`,
     [table],
   );
   const expected = new Set(sourceColumns.map(({ name }) => name));
@@ -132,6 +133,7 @@ async function copyTable(
     }
     copied++;
   }
+  // eslint-disable-next-line no-restricted-syntax -- The table name comes from the fixed import list and is quoted.
   const count = await target.query<{ count: string }>(`SELECT count(*) FROM ${tableName}`);
   if (count.rows[0]?.count !== String(copied)) throw new Error(`Row count mismatch for ${table}.`);
   return copied;
@@ -158,9 +160,22 @@ async function importSnapshot(source: Database.Database, target: Client, filenam
   const original = verifyRows(sourceAudit.iterate(), readAuditAnchor(filename));
   return inMigrationTransaction(target, async () => {
     await target.query('SET LOCAL search_path = public, pg_catalog');
+    const { rows: targetTables } = await target.query<{ name: string }>(
+      `SELECT table_name AS name FROM information_schema.tables
+       WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
+         AND table_name <> 'securedesk_migrations'`,
+    );
+    if (
+      targetTables.length !== tables.length ||
+      tables.some((table) => !targetTables.some(({ name }) => name === table))
+    ) {
+      throw new Error('PostgreSQL and SQLite application table names differ.');
+    }
     const tableNames = tables.map(identifier).join(', ');
+    // eslint-disable-next-line no-restricted-syntax -- Every name comes from the fixed import list and is quoted.
     await target.query(`LOCK TABLE ${tableNames} IN ACCESS EXCLUSIVE MODE`);
     for (const table of tables) {
+      // eslint-disable-next-line no-restricted-syntax -- The table name comes from the fixed import list and is quoted.
       const found = await target.query(`SELECT 1 FROM ${identifier(table)} LIMIT 1`);
       if (found.rowCount) throw new Error(`PostgreSQL target is not empty (${table}).`);
     }
@@ -214,18 +229,14 @@ async function importSnapshot(source: Database.Database, target: Client, filenam
         hash,
       ],
     );
+    // eslint-disable-next-line no-restricted-syntax -- PostgreSQL requires a literal here, and nextSequence is a checked integer.
     await target.query(`ALTER TABLE audit_log ALTER COLUMN seq RESTART WITH ${nextSequence}`);
     return counts;
   });
 }
 
-async function main(): Promise<void> {
-  const [input, ...extra] = process.argv.slice(2);
-  if (extra.length) throw new Error('Usage: npm run db:import:sqlite -- [path-to-sqlite-file]');
-  const filename = input
-    ? path.resolve(process.env.INIT_CWD ?? '.', input)
-    : resolveDbPath(process.env, 'DATABASE_PATH');
-  const target = new Client({ connectionString: postgresUrl('DATABASE_MIGRATOR_URL') });
+export async function importSqliteDatabase(filename: string, connectionString: string) {
+  const target = new Client({ connectionString });
   const directory = mkdtempSync(path.join(tmpdir(), 'securedesk-sqlite-import-'));
   try {
     const snapshot = path.join(directory, 'snapshot.sqlite');
@@ -240,9 +251,7 @@ async function main(): Promise<void> {
       runMigrations(db);
       await target.connect();
       await migratePostgres(target);
-      const counts = await importSnapshot(db.$client, target, filename);
-      for (const [table, count] of Object.entries(counts)) console.log(`${table}: ${count}`);
-      console.log('INTACT. Row counts matched. Appended one DATA_IMPORTED audit entry.');
+      return await importSnapshot(db.$client, target, filename);
     } finally {
       db.$client.close();
     }
@@ -252,7 +261,20 @@ async function main(): Promise<void> {
   }
 }
 
-void main().catch((error: unknown) => {
-  console.error(error instanceof Error ? error.message : 'PostgreSQL import failed.');
-  process.exitCode = 1;
-});
+async function main(): Promise<void> {
+  const [input, ...extra] = process.argv.slice(2);
+  if (extra.length) throw new Error('Usage: npm run db:import:sqlite -- [path-to-sqlite-file]');
+  const filename = input
+    ? path.resolve(process.env.INIT_CWD ?? '.', input)
+    : resolveDbPath(process.env, 'DATABASE_PATH');
+  const counts = await importSqliteDatabase(filename, postgresUrl('DATABASE_MIGRATOR_URL'));
+  for (const [table, count] of Object.entries(counts)) console.log(`${table}: ${count}`);
+  console.log('INTACT. Row counts matched. Appended one DATA_IMPORTED audit entry.');
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  void main().catch((error: unknown) => {
+    console.error(error instanceof Error ? error.message : 'PostgreSQL import failed.');
+    process.exitCode = 1;
+  });
+}

@@ -10,18 +10,18 @@ const sqlRestrictions = [
   },
   {
     selector:
-      'CallExpression[callee.property.name=/^(prepare|exec)$/] > TemplateLiteral[expressions.length>0]',
+      'CallExpression[callee.property.name=/^(prepare|exec|execute|query)$/] > TemplateLiteral[expressions.length>0]',
     message: 'Do not interpolate values into SQL. Use bound parameters.',
   },
   {
     selector:
-      "CallExpression[callee.property.name=/^(prepare|exec)$/] > BinaryExpression[operator='+']",
+      "CallExpression[callee.property.name=/^(prepare|exec|execute|query)$/] > BinaryExpression[operator='+']",
     message: 'Do not concatenate SQL strings. Use bound parameters.',
   },
 ];
 
 const sqlGap = String.raw`(?:\s|\/\*[\s\S]*?\*\/|--[^\r\n]*(?:\r?\n|$))+`;
-const auditMutation = String.raw`\b(?:update(?:${sqlGap}or${sqlGap}\w+)?|delete${sqlGap}from)${sqlGap}(?:[\w"\[\]\x60]+\s*\.\s*)?(?:audit_log\b|"audit_log"|\[audit_log\]|\x60audit_log\x60)`;
+const auditMutation = String.raw`\b(?:update(?:${sqlGap}or${sqlGap}\w+)?|delete${sqlGap}from|truncate(?:${sqlGap}table)?)${sqlGap}(?:[\w"\[\]\x60]+\s*\.\s*)?(?:audit_log\b|"audit_log"|\[audit_log\]|\x60audit_log\x60)`;
 
 const eslintConfig = defineConfig([
   ...nextVitals,
@@ -49,7 +49,6 @@ const eslintConfig = defineConfig([
       'scripts/audit-tamper-demo/demo.ts', // Local CLI copies files into its private demo directory.
       'src/server/alerts/file-alert-dispatcher.ts', // Operator config; private paths and no-follow open.
       'src/server/audit/anchor.ts', // Operator config; private paths and exclusive temporary write.
-      'src/server/db/connection.ts', // Parent directory of the configured SQLite database.
       'src/server/db/reset.ts', // Local operator CLI checks targets before resetting a database.
       'src/server/db/seeds/credentials-file.ts', // Local seed CLI writes credentials with mode 0600.
       'src/server/security/private-file.ts', // Validates configured private paths with lstat and realpath.
@@ -74,13 +73,14 @@ const eslintConfig = defineConfig([
   },
   {
     files: ['**/*.{ts,tsx}'],
-    ignores: ['src/server/db/migrations/**'],
+    ignores: ['src/server/db/migrations-sqlite-legacy/**', 'src/server/db/migrations-postgres/**'],
     rules: { 'no-restricted-syntax': ['error', ...sqlRestrictions] },
   },
   {
     files: ['**/*.{js,mjs,cjs,ts,tsx}'],
     ignores: [
-      'src/server/db/migrations/**',
+      'src/server/db/migrations-sqlite-legacy/**',
+      'src/server/db/migrations-postgres/**',
       'scripts/audit-tamper-demo/**',
       '**/*.{test,spec}.{ts,tsx}',
     ],
@@ -91,15 +91,15 @@ const eslintConfig = defineConfig([
         {
           selector:
             'CallExpression[callee.property.name=/^(update|delete)$/][arguments.0.name="auditLog"], CallExpression[callee.property.value=/^(update|delete)$/][arguments.0.name="auditLog"], CallExpression[callee.property.name=/^(update|delete)$/][arguments.0.property.name="auditLog"]',
-          message: 'audit_log is append-only. Updates and deletes are forbidden.',
+          message: 'audit_log is append-only. Mutations are forbidden.',
         },
         {
           selector: `Literal[value=/${auditMutation}/i], TemplateElement[value.cooked=/${auditMutation}/i]`,
-          message: 'audit_log is append-only. Updates and deletes are forbidden.',
+          message: 'audit_log is append-only. Mutations are forbidden.',
         },
         {
-          selector: `TaggedTemplateExpression[quasi.quasis.0.value.cooked=/\\b(?:update|delete${sqlGap}from)${sqlGap}$/i]:has(Identifier[name="auditLog"])`,
-          message: 'audit_log is append-only. Updates and deletes are forbidden.',
+          selector: `TaggedTemplateExpression[quasi.quasis.0.value.cooked=/\\b(?:update|delete${sqlGap}from|truncate(?:${sqlGap}table)?)${sqlGap}$/i]:has(Identifier[name="auditLog"])`,
+          message: 'audit_log is append-only. Mutations are forbidden.',
         },
       ],
     },

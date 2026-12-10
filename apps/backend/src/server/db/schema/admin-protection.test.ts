@@ -37,14 +37,14 @@ async function expectTriggerRejection(action: () => Promise<unknown>) {
 }
 
 describe('the database protects the ADMIN account (defense in depth behind the service layer)', () => {
-  it('rejects deleting ADMIN', async () => {
+  it('SEC-99 rejects deleting ADMIN', async () => {
     await expectTriggerRejection(
       async () => await db.delete(users).where(sql`${users.id} = ${adminId}`),
     );
     expect((await db.select().from(users)).map((row) => row.id)).toContain(adminId);
   });
 
-  it('rejects blocking ADMIN', async () => {
+  it('SEC-99 rejects blocking ADMIN', async () => {
     await expectTriggerRejection(async () => await updateAdmin({ isBlocked: true }));
   });
 
@@ -52,7 +52,7 @@ describe('the database protects the ADMIN account (defense in depth behind the s
     await expectTriggerRejection(async () => await updateAdmin({ deletedAt: new Date() }));
   });
 
-  it('rejects changing the role of ADMIN', async () => {
+  it('SEC-99 rejects changing the role of ADMIN', async () => {
     await expectTriggerRejection(async () => await updateAdmin({ roleId: ROLES.MANAGER }));
   });
 

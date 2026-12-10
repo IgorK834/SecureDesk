@@ -16,7 +16,7 @@ export function openLegacySqliteConnection(dbPath: string): Database.Database {
   return sqlite;
 }
 
-export const MIGRATIONS_FOLDER = path.join(__dirname, 'migrations');
+export const MIGRATIONS_FOLDER = path.join(__dirname, 'migrations-sqlite-legacy');
 
 /**
  * Applies pending migrations (append-only; already-applied ones are skipped, so existing

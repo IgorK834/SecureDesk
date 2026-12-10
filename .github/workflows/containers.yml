@@ -28,7 +28,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup
-      - name: Verify SQLite to PostgreSQL migration and role restrictions
+      - name: Verify SQLite to PostgreSQL migration on a fresh PostgreSQL service
         env:
           POSTGRES_DB: securedesk_import_test
           POSTGRES_USER: postgres
