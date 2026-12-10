@@ -2,12 +2,14 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
+import { schemaDiagram } from '../../../../../../scripts/postgres-schema.mjs';
+import { createMigratedDb as createPostgresDb } from '../__fixtures__/test-db';
 import { openLegacySqliteConnection, runMigrations } from '../migrate';
 
-// The ER diagram in docs/database-schema.md is part of the report. This test makes it
+// The ER diagram in docs/database-schema-sqlite-legacy.md is part of the report. This test makes it
 // executable: it fails when the diagram and the migrated database disagree.
-const DOC = path.resolve(__dirname, '../../../../../../docs/database-schema.md');
-const MERMAID = path.join(path.dirname(DOC), 'database-schema.mmd');
+const DOC = path.resolve(__dirname, '../../../../../../docs/database-schema-sqlite-legacy.md');
+const MERMAID = path.join(path.dirname(DOC), 'database-schema-sqlite-legacy.mmd');
 
 interface DiagramColumn {
   type: string;
@@ -24,7 +26,8 @@ function parseDiagram(markdown: string): Diagram {
   const block = markdown.startsWith('erDiagram\n')
     ? markdown
     : /```mermaid\s+erDiagram\n([\s\S]*?)```/.exec(markdown)?.[1];
-  if (!block) throw new Error('no mermaid erDiagram block found in docs/database-schema.md');
+  if (!block)
+    throw new Error('no mermaid erDiagram block found in docs/database-schema-sqlite-legacy.md');
 
   const entities: Diagram['entities'] = {};
   const relations: string[] = [];
@@ -185,7 +188,7 @@ const tables = () =>
       .all() as { name: string }[]
   ).map((row) => row.name);
 
-describe('docs/database-schema.md ER diagram matches the migrations', () => {
+describe('docs/database-schema-sqlite-legacy.md ER diagram matches the migrations', () => {
   it('uses the same columns, key markers and relationships in the standalone diagram', () => {
     const shape = ({ entities, relations }: Diagram) => ({
       entities: Object.fromEntries(
@@ -373,4 +376,13 @@ describe('parseDiagram (guards the guard)', () => {
 
     expect(Object.keys(parseDiagram(doc).entities.users ?? {})).not.toContain('first_name');
   });
+});
+
+it('matches the PostgreSQL ER diagram to the migrated database catalog', async () => {
+  const db = await createPostgresDb();
+  const diagram = await schemaDiagram(db.$client);
+  expect(readFileSync(path.join(path.dirname(DOC), 'database-schema.mmd'), 'utf8')).toBe(diagram);
+  expect(readFileSync(path.join(path.dirname(DOC), 'database-schema.md'), 'utf8')).toContain(
+    '```mermaid\n' + diagram + '```',
+  );
 });

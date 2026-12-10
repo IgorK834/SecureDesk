@@ -21,7 +21,7 @@ for (const [location, entry] of Object.entries(lock.packages)) {
     findings.push(`${location}: resolution must use the npm registry.`);
   }
   const name = location.split('node_modules/').at(-1);
-  if (entry.hasInstallScript && allowScripts[name] !== true) {
+  if (entry.hasInstallScript && typeof allowScripts[name] !== 'boolean') {
     findings.push(`${location}: install script requires review.`);
   }
 }
@@ -30,5 +30,5 @@ if (findings.length) {
   console.error(findings.join('\n'));
   process.exitCode = 1;
 } else {
-  console.log('Lockfile sources and install scripts passed.');
+  console.log('Lockfile sources and install-script decisions passed.');
 }

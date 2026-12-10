@@ -4,7 +4,7 @@ import ts from 'typescript';
 
 const root = resolve(import.meta.dirname, '..');
 const mapping = readFileSync(join(root, 'docs/testing.md'), 'utf8');
-const required = new Set(mapping.match(/SEC-\d{2}/g) ?? []);
+const required = new Set(mapping.match(/\bSEC-\d{2,3}\b/g) ?? []);
 
 function filesUnder(directory: string): string[] {
   return readdirSync(directory).flatMap((entry) => {
@@ -39,7 +39,7 @@ for (const file of filesUnder(root)) {
     ) {
       const title = node.arguments[0];
       if (title && (ts.isStringLiteral(title) || ts.isNoSubstitutionTemplateLiteral(title))) {
-        for (const id of title.text.match(/SEC-\d{2}/g) ?? []) covered.add(id);
+        for (const id of title.text.match(/\bSEC-\d{2,3}\b/g) ?? []) covered.add(id);
       }
     }
     ts.forEachChild(node, visit);

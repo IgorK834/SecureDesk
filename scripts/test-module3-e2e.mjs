@@ -34,8 +34,6 @@ try {
       env: {
         ...process.env,
         SECUREDESK_E2E_DIR: temp,
-        DATABASE_PATH: path.join(temp, 'dev.sqlite'),
-        TEST_DATABASE_PATH: path.join(temp, 'test.sqlite'),
         LOKI_PUSH_URL: '',
         ALERT_WEBHOOK_URL: '',
         CANARYTOKENS_WEBHOOK_SECRET: '',

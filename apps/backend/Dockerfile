@@ -31,7 +31,8 @@ COPY --from=build --chown=1000:1000 /app/apps/backend/.next/standalone ./
 # Pick up security fixes when the Debian slim base has not been refreshed yet.
 # hadolint ignore=DL3008
 RUN apt-get update && apt-get install -y --no-install-recommends --only-upgrade \
-      libpam-modules libpam-modules-bin libpam-runtime libpam0g libzstd1 zlib1g \
+      bsdutils libblkid1 libc-bin libc6 libmount1 libpam-modules libpam-modules-bin \
+      libpam-runtime libpam0g libsmartcols1 libuuid1 libzstd1 mount util-linux util-linux-extra zlib1g \
     && rm -rf /var/lib/apt/lists/* \
     && install -d -m 0700 -o 1000 -g 1000 /data /data/audit /data/alerts
 USER 1000:1000

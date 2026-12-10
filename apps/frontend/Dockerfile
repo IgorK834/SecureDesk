@@ -15,6 +15,9 @@ RUN XCADDY_SETCAP=0 xcaddy build v2.11.9 --output /usr/bin/caddy \
     --replace golang.org/x/net=golang.org/x/net@v0.62.0
 
 FROM caddy:2.11.9-alpine
+# Pick up patched BusyBox and OpenSSL packages from the runtime distribution.
+# hadolint ignore=DL3017
+RUN apk upgrade --no-cache busybox busybox-binsh libcrypto3 libssl3 ssl_client
 COPY --from=caddy-build /usr/bin/caddy /usr/bin/caddy
 COPY apps/frontend/Caddyfile /etc/caddy/Caddyfile
 COPY --from=build /app/apps/frontend/dist/frontend/browser /srv

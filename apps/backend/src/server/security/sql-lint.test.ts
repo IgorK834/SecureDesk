@@ -26,6 +26,9 @@ describe('SQL construction lint guard (SEC-25)', () => {
 
   it.each([
     ['template interpolation', 'db.prepare(`SELECT * FROM users WHERE id = ${id}`);'],
+    ['PostgreSQL template interpolation', 'pool.query(`SELECT * FROM users WHERE id = ${id}`);'],
+    ['PostgreSQL string concatenation', "pool.query('DELETE FROM users WHERE id = ' + id);"],
+    ['Drizzle string interpolation', 'db.execute(`SELECT * FROM users WHERE id = ${id}`);'],
     ['string concatenation', "db.exec('DELETE FROM users WHERE id = ' + id);"],
   ])('rejects %s passed to a raw database method', async (_, code) => {
     const messages = await securityMessages(code);
@@ -36,7 +39,9 @@ describe('SQL construction lint guard (SEC-25)', () => {
 
   it('allows a static SQL literal and parameter binding', async () => {
     expect(
-      await securityMessages("db.prepare('SELECT * FROM users WHERE id = ?').get(id);"),
+      await securityMessages(
+        "pool.query('SELECT * FROM users WHERE id = $1', [id]); db.execute(sql`SELECT * FROM users WHERE id = ${id}`);",
+      ),
     ).toStrictEqual([]);
   });
 
@@ -44,7 +49,7 @@ describe('SQL construction lint guard (SEC-25)', () => {
     expect(
       await securityMessages(
         "import { sql } from 'drizzle-orm'; sql.raw(knownMigrationFragment);",
-        'src/server/db/migrations/example.ts',
+        'src/server/db/migrations-sqlite-legacy/example.ts',
       ),
     ).toStrictEqual([]);
   });
@@ -53,6 +58,7 @@ describe('SQL construction lint guard (SEC-25)', () => {
 describe('SEC-77 audit log mutation lint guard', () => {
   it.each([
     'db.delete(auditLog).run();',
+    'pool.query("TRUNCATE TABLE public.audit_log");',
     'db.update(auditLog).set({ outcome: "SUCCESS" }).run();',
     'db["delete"](auditLog).run();',
     'db.update(schema.auditLog).run();',
@@ -66,7 +72,7 @@ describe('SEC-77 audit log mutation lint guard', () => {
   });
 
   it.each([
-    'src/server/db/migrations/example.ts',
+    'src/server/db/migrations-sqlite-legacy/example.ts',
     'scripts/audit-tamper-demo/probes.ts',
     'src/server/audit/example.test.ts',
   ])('permits an intentional probe in %s', async (file) => {

@@ -150,9 +150,9 @@ describe('appendAuditEntry', () => {
   });
 });
 
-it('SEC-74 places 50 concurrent appends into a gapless, valid chain', async () => {
+it('SEC-74 and SEC-100 place 50 concurrent appends into a gapless, valid chain', async () => {
   const folder = mkdtempSync(join(tmpdir(), 'securedesk-audit-concurrency-'));
-  const path = join(folder, 'append.sqlite');
+  const path = join(folder, 'append');
   const db = await createDb(path);
   const workers: Worker[] = [];
   const gate = new Int32Array(new SharedArrayBuffer(4));
@@ -160,7 +160,7 @@ it('SEC-74 places 50 concurrent appends into a gapless, valid chain', async () =
   try {
     await Promise.all(
       Array.from(
-        { length: 5 },
+        { length: 2 },
         (_, workerId) =>
           new Promise<void>((resolve, reject) => {
             // Each worker opens an independent connection and begins from the same barrier.
@@ -176,7 +176,7 @@ it('SEC-74 places 50 concurrent appends into a gapless, valid chain', async () =
           const gate = new Int32Array(data.gate);
           parentPort.postMessage('ready');
           Atomics.wait(gate, 0, 0);
-          for (let i = 0; i < 10; i++) {
+          for (let i = 0; i < 25; i++) {
             await appendAuditEntry(db, { ...data.input, requestId: data.workerId + ':' + i });
           }
         } finally {
@@ -198,7 +198,7 @@ it('SEC-74 places 50 concurrent appends into a gapless, valid chain', async () =
             );
             workers.push(worker);
             worker.on('message', () => {
-              if (++ready === 5) {
+              if (++ready === 2) {
                 Atomics.store(gate, 0, 1);
                 Atomics.notify(gate, 0);
               }

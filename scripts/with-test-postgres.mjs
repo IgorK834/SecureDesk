@@ -1,21 +1,28 @@
 import { randomBytes } from 'node:crypto';
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { setTimeout } from 'node:timers/promises';
+import { PostgreSqlContainer } from '@testcontainers/postgresql';
 import { Client } from 'pg';
 
 const [command, ...args] = process.argv.slice(2);
 if (!command) throw new Error('Supply the test command.');
 
-const container = `securedesk-test-${randomBytes(6).toString('hex')}`;
 const bootstrapPassword = randomBytes(24).toString('hex');
 const appPassword = randomBytes(24).toString('hex');
 const migratorPassword = randomBytes(24).toString('hex');
 const database = 'securedesk_template';
 const scratch = mkdtempSync(path.join(tmpdir(), 'securedesk-test-'));
-let started = false;
+let container;
+
+class LoopbackPostgresContainer extends PostgreSqlContainer {
+  constructor() {
+    super('postgres:17-alpine');
+    // Bind the published test port to loopback as well as choosing an ephemeral port.
+    this.hostConfig.PortBindings['5432/tcp'][0].HostIp = '127.0.0.1';
+  }
+}
 
 function run(command, args, env) {
   return new Promise((resolve, reject) => {
@@ -26,51 +33,18 @@ function run(command, args, env) {
 }
 
 try {
-  execFileSync(
-    'docker',
-    [
-      'run',
-      '--detach',
-      '--rm',
-      '--name',
-      container,
-      '--publish',
-      '127.0.0.1::5432',
-      '--tmpfs',
-      '/var/lib/postgresql/data:rw,size=512m',
-      '--env',
-      'POSTGRES_PASSWORD',
-      'postgres:17-alpine',
-      '-c',
-      'fsync=off',
-      '-c',
-      'synchronous_commit=off',
-      '-c',
-      'full_page_writes=off',
-    ],
-    { env: { ...process.env, POSTGRES_PASSWORD: bootstrapPassword }, stdio: 'pipe' },
-  );
-  started = true;
-  const bound = execFileSync('docker', ['port', container, '5432/tcp'], {
-    encoding: 'utf8',
-  }).trim();
-  const address = bound.match(/^127\.0\.0\.1:\d+$/)?.[0];
-  if (!address) throw new Error('PostgreSQL test container did not bind to local loopback.');
+  container = await new LoopbackPostgresContainer()
+    .withDatabase('postgres')
+    .withUsername('postgres')
+    .withPassword(bootstrapPassword)
+    .withTmpFs({ '/var/lib/postgresql/data': 'rw,size=512m' })
+    .withCommand(['-c', 'fsync=off', '-c', 'synchronous_commit=off', '-c', 'full_page_writes=off'])
+    .start();
+  const address = `127.0.0.1:${container.getPort()}`;
   const adminUrl = `postgresql://postgres:${bootstrapPassword}@${address}/postgres`;
-  let connected;
-  for (let i = 0; i < 30; i++) {
-    const client = new Client({ connectionString: adminUrl, connectionTimeoutMillis: 1_000 });
-    try {
-      await client.connect();
-      connected = client;
-      break;
-    } catch {
-      await client.end();
-      await setTimeout(300);
-    }
-  }
-  if (!connected) throw new Error('PostgreSQL test container did not become ready.');
+  const connected = new Client({ connectionString: adminUrl, connectionTimeoutMillis: 5_000 });
   try {
+    await connected.connect();
     await connected.query(
       `CREATE ROLE securedesk_app LOGIN PASSWORD '${appPassword}'; CREATE ROLE securedesk_migrator LOGIN PASSWORD '${migratorPassword}';`,
     );
@@ -99,7 +73,13 @@ try {
     DATABASE_MIGRATOR_URL: migratorUrl,
     DATABASE_URL: appUrl,
   };
-  if (await run('npm', ['run', 'db:migrate'], env))
+  if (
+    await run(
+      process.execPath,
+      ['--import', 'tsx', 'apps/backend/scripts/migrate-postgres.ts'],
+      env,
+    )
+  )
     throw new Error('Test template migration failed.');
   const admin = new Client({ connectionString: adminUrl });
   try {
@@ -116,5 +96,5 @@ try {
   process.exitCode = 1;
 } finally {
   rmSync(scratch, { recursive: true, force: true });
-  if (started) execFileSync('docker', ['rm', '--force', container], { stdio: 'ignore' });
+  await container?.stop();
 }

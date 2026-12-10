@@ -120,8 +120,8 @@ npm run check:image-locations      # repository images must live under docs/repo
 ```
 
 Coverage uses V8 and **fails the run below 80%** for lines, statements, functions and branches (`vitest.config.ts`).
-Vitest and Playwright run a disposable PostgreSQL container bound to loopback. Playwright seeds
-its own database and writes generated test credentials to the ignored `tests/e2e/.credentials.json`
+Vitest and Playwright each use Testcontainers to start a disposable PostgreSQL server bound to
+loopback. Playwright seeds its own database and writes generated test credentials to the ignored `tests/e2e/.credentials.json`
 or the supplied `SECUREDESK_E2E_DIR`. Browser evidence is reproduced under `docs/report-evidence/`.
 
 The Module 2 release check is three consecutive `npm run test:e2e:module2` runs. It regenerates the
