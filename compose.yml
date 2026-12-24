@@ -42,7 +42,7 @@ services:
       ]
   postgres:
     <<: *hardened
-    image: postgres:17-alpine
+    image: postgres:19-alpine
     user: '70:70'
     tmpfs: [/tmp, '/var/run/postgresql:uid=70,gid=70,mode=3775']
     depends_on:
